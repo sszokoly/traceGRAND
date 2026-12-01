@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+syslog*
+.openspec*
+.agents/*
+docs/*
+data/*
+openspec/*
+tests/*
+examples/*

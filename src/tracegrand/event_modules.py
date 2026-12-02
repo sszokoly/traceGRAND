@@ -12,7 +12,11 @@ from .events import TraceEvent
 
 @dataclass(frozen=True, slots=True)
 class CaptureHeader:
-    """Metadata retained from a supported Grandstream capture header."""
+    """Metadata retained from a supported Grandstream capture header.
+
+    ``escaped_newline`` marks a removed collector-export record terminator;
+    ordinary capture headers keep the backward-compatible false default.
+    """
 
     sender: str
     severity: str

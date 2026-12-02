@@ -24,7 +24,17 @@ _CONTENT_LENGTH = re.compile(r"\A(?:Content-Length|l)\s*:\s*(?P<length>[0-9]+)\s
 _DIGEST_HEADER = re.compile(
     r"\A(?:Authorization|Proxy-Authorization):[ \t]*Digest[ \t]+", re.I
 )
+_DIGEST_CHALLENGE_HEADER = re.compile(
+    r"\A(?:WWW-Authenticate|Proxy-Authenticate):[ \t]*Digest[ \t]+", re.I
+)
 _DIGEST_TOKEN = re.compile(r"[A-Za-z0-9.!%*_+`'~-]+")
+_CONTACT_INSTANCE = re.compile(
+    r'\A(?:Contact|m):[ \t]*<(?P<uri>sips?:[^<>"\\\s]+)>'
+    r"(?:;[A-Za-z0-9_.+-]+(?:=[A-Za-z0-9_.+-]+)?)*"
+    r';\+sip\.instance="<urn:uuid:(?P<uuid>[0-9a-f-]{0,36})'
+    r'(?P<closing>>")?(?P<tail>(?:;[A-Za-z0-9_.+-]+(?:=[A-Za-z0-9_.+-]+)?)*)\Z',
+    re.I,
+)
 _RECORD_ROUTE_OPEN = re.compile(
     r'\ARecord-Route:[ \t]*<(?P<uri>sips?:[^\s<>",\\]+)\Z', re.I
 )
@@ -112,9 +122,11 @@ def _record_route_unfinished(header: str) -> bool:
     return True
 
 
-def _digest_header_state(header: str) -> Literal["invalid", "unfinished", "complete"]:
+def _digest_header_state(
+    header: str, *, challenge: bool = False,
+) -> Literal["invalid", "unfinished", "complete"]:
     """Recognize Digest parameter syntax, not credentials or authentication."""
-    match = _DIGEST_HEADER.match(header)
+    match = (_DIGEST_CHALLENGE_HEADER if challenge else _DIGEST_HEADER).match(header)
     if match is None:
         return "invalid"
     index, size = match.end(), len(header)
@@ -159,12 +171,39 @@ def _digest_header_state(header: str) -> Literal["invalid", "unfinished", "compl
         while index < size and header[index] in " \t":
             index += 1
         if index == size:
-            return "complete" if {"nonce", "uri", "response"} <= parameters else "invalid"
+            required = {"nonce", "realm"} if challenge else {"nonce", "uri", "response"}
+            return "complete" if required <= parameters else "invalid"
         if header[index] != ",":
             return "invalid"
         index += 1
         while index < size and header[index] in " \t":
             index += 1
+
+
+def _exported_header_state(header: str) -> Literal["invalid", "unfinished", "complete"]:
+    """Recognize only the split header forms observed in viewer exports."""
+    if _DIGEST_HEADER.match(header):
+        return _digest_header_state(header)
+    if _DIGEST_CHALLENGE_HEADER.match(header):
+        return _digest_header_state(header, challenge=True)
+    if _record_route_unfinished(header):
+        return "unfinished"
+    if header.endswith(">") and _record_route_unfinished(header[:-1]):
+        return "complete"
+    contact = _CONTACT_INSTANCE.fullmatch(header)
+    if contact is not None and _URI.fullmatch(contact["uri"]) is not None:
+        uuid = contact["uuid"]
+        shape = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+        if any(
+            (expected == "-") != (actual == "-")
+            for actual, expected in zip(uuid, shape)
+        ):
+            return "invalid"
+        if contact["closing"]:
+            return "complete" if len(uuid) == len(shape) else "invalid"
+        if not contact["tail"]:
+            return "unfinished"
+    return "invalid"
 
 
 class _SIPWireBuilder:
@@ -469,10 +508,12 @@ class SIPCollector:
     repeated_frame: bool = False
     complete: bool = False
     _sender: str | None = None
+    _escaped_newline: bool = False
     _undecided: bool = False
     _foreign_run: bool = False
     _digest_tail_pending: bool = field(default=False, init=False, repr=False)
     _route_closer_pending: bool = field(default=False, init=False, repr=False)
+    _exported_tail_sequence: int | None = field(default=None, init=False, repr=False)
     _wire: _SIPWireBuilder = field(
         default_factory=_SIPWireBuilder,
         init=False,
@@ -488,10 +529,23 @@ class SIPCollector:
         """Append owned bytes, bypass framed gaps, or finalize/replay a boundary."""
         digest_tail_pending = self._digest_tail_pending
         route_closer_pending = self._route_closer_pending
+        exported_tail_sequence = self._exported_tail_sequence
         # Eligibility lasts one physical fragment, never through a diagnostic.
         self._digest_tail_pending = False
         self._route_closer_pending = False
+        self._exported_tail_sequence = None
         same_source = self._same_source(fragment)
+        if exported_tail_sequence is not None:
+            if (
+                fragment.sequence == exported_tail_sequence
+                and same_source and fragment.ts is None
+                and fragment.header is not None and fragment.header.escaped_newline
+                and self._append_exported_tail(fragment.payload)
+            ):
+                return CollectorResult.keep()
+            # A known incomplete exported header cannot safely survive a gap
+            # or unrelated record, even if an attacker chose a matching length.
+            return CollectorResult.abandon(replay=True)
         if self.complete:
             boundary = fragment if same_source else None
             return self._complete(replay=True, boundary=boundary)
@@ -505,6 +559,8 @@ class SIPCollector:
                 and frame["stack"] == self.stack
                 and frame["action"] == self._action
                 and int(frame["length"]) == self.declared_length
+                and fragment.header is not None
+                and fragment.header.escaped_newline == self._escaped_newline
                 and not _is_sip_start(frame["initial"])
             ):
                 self.repeated_frame = True
@@ -513,16 +569,22 @@ class SIPCollector:
                 if not self._append_chunk(frame["initial"]):
                     return self._complete(replay=True, boundary=fragment)
                 self._digest_tail_pending = (
-                    bool(frame["initial"].strip())
+                    not self._escaped_newline and bool(frame["initial"].strip())
                     and not self._wire.in_body
                     and _digest_header_state(self._wire.headers[-1]) == "unfinished"
                 )
                 self._route_closer_pending = (
-                    bool(frame["initial"].strip())
+                    not self._escaped_newline and bool(frame["initial"].strip())
                     and not self._wire.in_body
                     and all(char.isprintable() or char == "\t" for char in frame["initial"])
                     and _record_route_unfinished(self._wire.headers[-1])
                 )
+                if (
+                    self._escaped_newline and bool(frame["initial"].strip())
+                    and not self._wire.in_body
+                    and _exported_header_state(self._wire.headers[-1]) == "unfinished"
+                ):
+                    self._exported_tail_sequence = fragment.sequence + 1
                 return CollectorResult.keep()
             return self._complete(replay=True, boundary=fragment)
 
@@ -613,6 +675,22 @@ class SIPCollector:
             return False
         return self._append_chunk(">")
 
+    def _append_exported_tail(self, chunk: str) -> bool:
+        lines = chunk.splitlines()
+        if len(lines) != 1:
+            return False
+        line = lines[0].lstrip().rstrip("\r")
+        if (
+            not line
+            or any(not char.isprintable() and char != "\t" for char in line)
+            or _HEADER_START.match(line) or _EPOCH_PREFIX.match(line)
+            or line.startswith("SIPStack(")
+            or len(line.encode("utf-8")) > self.declared_length - self._wire.byte_length
+            or _exported_header_state(self._wire.headers[-1] + line) != "complete"
+        ):
+            return False
+        return self._append_chunk(line)
+
     def _complete(
         self, *, replay: bool, boundary: CaptureFragment | None
     ) -> CollectorResult:
@@ -666,6 +744,7 @@ class SIPModule:
             chunks=[match["initial"]],
             repeated_frame=repeated_frame,
             _sender=fragment.header.sender,
+            _escaped_newline=fragment.header.escaped_newline,
             _undecided=match["epoch"] is None and not repeated_frame,
         )
         return collector
@@ -675,6 +754,8 @@ class SIPModule:
         collector: SIPCollector,
         boundary: CaptureFragment | None,
     ) -> SIPEvent | None:
+        if collector._exported_tail_sequence is not None:
+            return None
         wire = reconstruct_sip_wire(collector.chunks)
         if wire is None or len(wire.encode("utf-8")) != collector.declared_length:
             return None

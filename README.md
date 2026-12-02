@@ -131,3 +131,29 @@ receiver/follower; uncertain ATA writes are not automatically retried. Explicit
 local UDP tracing and file preload. `--model` only skips hardware discovery.
 Stop/Quit flush accepted datagrams but do not restore or disable ATA syslog
 settings; packet-capture Stop/Delete is never an automatic exit action.
+
+### AudioCodes Syslog Viewer exports
+
+The existing parser also accepts Grandstream collector logs exported by
+AudioCodes Syslog Viewer. No separate parser, format switch, or conversion of
+the original file is needed:
+
+```sh
+tracegrand data/syslog_working.txt
+tracegrand-tui data/syslog_working.txt --model HT818V2 --no-discovery
+```
+
+Collector records may end with AudioCodes' literal `\n` marker before the
+physical line ending. Parsing removes only that final export marker; interior
+escapes remain literal, and neither input files nor raw live logs are rewritten.
+Ordinary and exported records can coexist in one file. The shared event API
+(`iter_syslog_events`), text CLI, TUI preload, and live following all use this
+same normalization.
+
+The existing SIP collector additionally reconstructs supported split Contact
+UUID-instance, Digest authorization/challenge, and Record-Route headers from
+immediately adjacent, same-source exported records. Complete SIP messages must
+still match the logger's declared byte length. Foreign records, diagnostics,
+invalid tails, and unsupported or truncated continuations are not guessed or
+padded into messages. This preserves normal SIP/FXS handling rather than
+displaying only escaped “183 Session Progress” responses.

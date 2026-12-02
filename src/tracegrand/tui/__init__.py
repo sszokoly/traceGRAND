@@ -7,17 +7,19 @@ from .app import TraceApp
 
 
 def main() -> None:
-    """Run the UDP capture and file-follow dashboard."""
+    """Preload optional input, then allow UDP capture to a separate live log."""
     parser = argparse.ArgumentParser(description="Textual SIP / analog event ladder.")
-    parser.add_argument("syslog_path", nargs="?", type=Path, default=Path("syslog.log"))
+    parser.add_argument("input_path", nargs="?", type=Path, help="Read-only syslog file to preload on launch.")
+    parser.add_argument("--output", type=Path, default=Path("syslog.log"), help="Live syslog output (default: syslog.log); must not alias the input.")
     parser.add_argument("--model", help="Hardware layout override (skip discovery), e.g. HT818V2.")
     parser.add_argument("--primary", help="Primary SIP server IP; otherwise learn peers from events.")
     parser.add_argument("--failover", help="Optional failover SIP server IP.")
-    parser.add_argument("--ata-url", help="ATA base URL for read-only hardware discovery.")
-    parser.add_argument("--no-discovery", action="store_true", help="Do not connect to the ATA.")
+    parser.add_argument("--ata-url", help="ATA base URL for hardware discovery and capture controls, plus trace syslog setup.")
+    parser.add_argument("--no-discovery", action="store_true", help="Disable all ATA access, including capture controls.")
     args = parser.parse_args()
     TraceApp(
-        args.syslog_path,
+        args.output,
+        input_path=args.input_path,
         model=args.model,
         primary=args.primary,
         failover=args.failover,

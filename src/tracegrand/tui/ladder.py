@@ -435,6 +435,22 @@ class LadderView(ScrollView, can_focus=True):
         self.follow_tail = True
         self.configure_viewport()
 
+    def _scroll_update(self, virtual_size: Size) -> None:
+        # Textual repaints scrollbar tracks on every layout, even when only an
+        # absolute notice changed. Keep those unrelated cells untouched unless
+        # a scrollbar input really changed; normal scroll/style refreshes still
+        # go through their own reactive watchers.
+        state = (
+            virtual_size, self.container_size, self.scroll_x, self.scroll_y,
+            self.styles.overflow_x, self.styles.overflow_y,
+            self.styles.scrollbar_size_horizontal, self.styles.scrollbar_size_vertical,
+            self.show_horizontal_scrollbar, self.show_vertical_scrollbar,
+        )
+        if state == getattr(self, "_last_scroll_update", None):
+            return
+        super()._scroll_update(virtual_size)
+        self._last_scroll_update = state
+
     def configure_viewport(self, geometry: PaneGeometry | None = None) -> None:
         """Update horizontal bounds without changing vertical follow/review."""
         geometry = geometry or self.viewport.geometry

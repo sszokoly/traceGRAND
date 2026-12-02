@@ -207,6 +207,11 @@ class ATAClient:
         """Stop an active packet capture."""
         await self._packet_capture_command(start=False)
 
+    async def packet_capture_delete(self) -> None:
+        """Explicitly delete the ATA capture; download never does this itself."""
+        payload = await self._post_form("/cgi-bin/delete_pcap", {})
+        self._require_success(payload)
+
     async def packet_capture_download(
         self, destination: str | Path
     ) -> Path:

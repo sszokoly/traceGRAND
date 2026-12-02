@@ -22,6 +22,7 @@ class CaptureHeader:
     tag: str
     rfc3164_ts: datetime | None = None
     collector_ts: datetime | None = None
+    escaped_newline: bool = False
 
 
 @dataclass(frozen=True, slots=True)

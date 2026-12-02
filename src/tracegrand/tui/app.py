@@ -10,7 +10,9 @@ from pathlib import Path
 import re
 from typing import Protocol, Self
 
+from rich.console import RenderableType
 from textual import events, on
+from textual._compositor import ChopsUpdate
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -45,6 +47,11 @@ from .buffer import RetainedEntry
 from .filter_worker import ProjectionCoordinator
 from .filter import FilterConfiguration
 from .filtering import FilterError, parse_filter
+from .capture import CaptureAction, CaptureClient, CaptureController, CaptureSnapshot, Severity
+from .capture_notice import CaptureNotice, clip_notice_update
+from .acquisition import (
+    TraceSetupError, discover_syslog_destination, local_io, validate_live_output,
+)
 from .viewport import HorizontalViewport, PaneGeometry
 
 
@@ -71,6 +78,12 @@ class TraceReceiver(Protocol):
     async def wait_closed(self) -> None: ...
 
 
+class PreloadSource(Protocol):
+    def __call__(
+        self, path: Path, *, modules: tuple[EventModuleFactory, ...],
+    ) -> AsyncGenerator[TraceEvent, None]: ...
+
+
 ReceiverFactory = Callable[[Path], TraceReceiver]
 StatusLoader = Callable[[], Awaitable[PortStatusSnapshot]]
 _TIME_PREFIX = re.compile(
@@ -88,6 +101,13 @@ async def follow_capture(
     )) as stream:
         async for event in stream:
             yield event
+
+
+def read_capture(
+    path: Path, *, modules: tuple[EventModuleFactory, ...],
+) -> AsyncGenerator[TraceEvent, None]:
+    """Read one finite input pass without changing the live follower's EOF policy."""
+    return iter_syslog_events(path, follow=False, modules=modules)
 
 
 def create_receiver(path: Path) -> SyslogReceiver:
@@ -157,7 +177,7 @@ class EntityControlsClip(Horizontal):
 
 
 class DiagnosticControls(Horizontal):
-    """Placeholder buttons, aligned with the same entity widths as the ladder."""
+    """Device-backed capture and recording previews aligned with the ladder."""
 
     DEFAULT_CSS = """
     DiagnosticControls { height: 2; }
@@ -165,6 +185,7 @@ class DiagnosticControls(Horizontal):
     DiagnosticControls #control-world { height: 2; }
     DiagnosticControls Static { height: 1; content-align: center middle; }
     DiagnosticControls Button { width: 1fr; min-width: 6; height: 1; margin: 0; padding: 0 1; }
+    DiagnosticControls #pcap-download:disabled { background: $surface; color: $text-muted; text-opacity: 100%; }
     """
 
     class RevealEntity(Message):
@@ -172,10 +193,18 @@ class DiagnosticControls(Horizontal):
             super().__init__()
             self.key = key
 
-    def __init__(self, model: LadderModel, viewport: HorizontalViewport) -> None:
+    class CaptureRequested(Message):
+        def __init__(self, action: CaptureAction) -> None:
+            super().__init__()
+            self.action: CaptureAction = action
+
+    def __init__(
+        self, model: LadderModel, viewport: HorizontalViewport, capture: CaptureController,
+    ) -> None:
         super().__init__(id="diagnostics")
         self.model = model
         self.viewport = viewport
+        self.capture = capture
         self.preview_states: dict[str, bool] = {}
         self._button_entities: dict[str, str] = {}
 
@@ -190,19 +219,26 @@ class DiagnosticControls(Horizontal):
         for index, entity in enumerate(self.model.entities):
             children = []
             if index == 0:
+                snapshot = self.capture.snapshot
                 children = [
-                    Static("Packet capture"),
+                    Static("Capture"),
                     Button(
-                        "Stop" if self.preview_states.get("pcap-toggle") else "Start",
-                        variant="primary",
+                        snapshot.label,
+                        variant="error" if snapshot.running else "primary",
                         id="pcap-toggle",
                         compact=True,
+                        disabled=not snapshot.toggle_enabled,
+                        tooltip=snapshot.explanation,
                     ),
                 ]
             elif entity.kind == "ata":
                 children = [
                     Static("PCAP file"),
-                    Button("Download", variant="primary", id="pcap-download", compact=True),
+                    Button(
+                        "Download", variant="primary", id="pcap-download", compact=True,
+                        disabled=not self.capture.snapshot.download_enabled,
+                        tooltip=self.capture.snapshot.explanation,
+                    ),
                 ]
             elif entity.kind == "analog":
                 button_id = f"record-{entity.key}"
@@ -234,6 +270,21 @@ class DiagnosticControls(Horizontal):
         right.styles.width = self.viewport.geometry.window_width - 2 - self.viewport.header_end
         yield right
 
+    def apply_capture(self) -> bool:
+        """Change only existing buttons, returning whether focus needs repair."""
+        snapshot = self.capture.snapshot
+        lost_focus = False
+        for button in self.query("#pcap-toggle, #pcap-download").results(Button):
+            toggle = button.id == "pcap-toggle"
+            disabled = not (snapshot.toggle_enabled if toggle else snapshot.download_enabled)
+            lost_focus |= disabled and button.has_focus
+            if toggle:
+                button.label = snapshot.label
+                button.variant = "error" if snapshot.running else "primary"
+            button.disabled = disabled
+            button.tooltip = snapshot.explanation
+        return lost_focus
+
     def apply_viewport(self) -> None:
         if self.query("#control-world"):
             self.query_one("#control-spacer").styles.width = self.viewport.header_start
@@ -263,10 +314,17 @@ class DiagnosticControls(Horizontal):
     def preview(self, event: Button.Pressed) -> None:
         event.stop()
         button_id = event.button.id or ""
-        if button_id != "pcap-download":
-            running = not self.preview_states.get(button_id, False)
-            self.preview_states[button_id] = running
-            event.button.label = "Stop" if running else "Start"
+        if button_id in {"pcap-toggle", "pcap-download"}:
+            if not event.button.disabled:
+                action = (
+                    "download" if button_id == "pcap-download"
+                    else "stop" if self.capture.snapshot.running else "start"
+                )
+                self.post_message(self.CaptureRequested(action))
+            return
+        running = not self.preview_states.get(button_id, False)
+        self.preview_states[button_id] = running
+        event.button.label = "Stop" if running else "Start"
         self.notify("Placeholder only — no capture, recording, or download request was sent.")
 
 
@@ -305,7 +363,7 @@ class DashboardScreen(Screen[None]):
 
 
 class TraceApp(App[None]):
-    """A dashboard that owns its UDP receiver and file follower as one session."""
+    """Preload read-only input, then own live output and its receiver/follower."""
 
     TITLE = "traceGRAND"
     CSS = """
@@ -313,7 +371,7 @@ class TraceApp(App[None]):
     $trace-running-text: black;
 
     Screen { background: $background; color: $foreground; }
-    DashboardScreen { layers: base sip-details trace-start trace-filter trace-quit; }
+    DashboardScreen { layers: base capture-notice sip-details trace-start trace-filter trace-quit; }
     #dashboard { height: 1fr; border: round $primary; }
     #control-rule, #title-rule, #body-rule { height: 1; color: $primary; }
     #menu { height: 1; background: $foreground; color: $background; }
@@ -347,23 +405,34 @@ class TraceApp(App[None]):
         self,
         path: Path = Path("syslog.log"),
         *,
+        input_path: Path | None = None,
         model: str | None = None,
         primary: str | None = None,
         failover: str | None = None,
         discover: bool = True,
         ata_url: str | None = None,
         source: EventSource = follow_capture,
+        preload_source: PreloadSource = read_capture,
         receiver_factory: ReceiverFactory = create_receiver,
         status_loader: StatusLoader | None = None,
+        capture_client_factory: Callable[[], CaptureClient] | None = None,
+        destination_resolver: Callable[[str], str] = discover_syslog_destination,
         max_events: int | None = None,
         event_catalog: EventCatalog = EVENT_CATALOG,
     ) -> None:
         super().__init__()
         self.path = path
+        self.input_path = input_path
+        self.preload_source = preload_source
+        self.preloading = input_path is not None
+        self.preloaded_events = 0
         self.source = source
         self.receiver_factory = receiver_factory
         self.ata_url = ata_url or os.getenv("ATA_URL", DEFAULT_BASE_URL)
+        self.ata_enabled = discover
+        self.destination_resolver = destination_resolver
         self.discover = discover and model is None
+        self._discovery_ready = asyncio.Event()
         self.status_loader = status_loader or self._read_port_status
         self.model_name = model
         self.ladder_model = LadderModel(
@@ -383,10 +452,17 @@ class TraceApp(App[None]):
         self.event_catalog = event_catalog
         self.confirmed_event_keys = event_catalog.keys
         self._trace_worker: Worker[None] | None = None
+        self._preload_worker: Worker[None] | None = None
         self._discovery_worker: Worker[None] | None = None
         self._pending: list[RetainedEntry] = []
         self._shutting_down = False
+        self.capture = CaptureController(
+            capture_client_factory or self._create_capture_client,
+            enabled=discover, changed=self._capture_changed, notify=self._capture_notify,
+        )
         self.notice = "Press s to choose event types and confirm Start. End=Follow."
+        if self.preloading:
+            self.notice = f"Loading syslog input: {self.input_path}."
         self.hardware_notice = model or "Hardware unknown"
         if model is not None and not self.ladder_model.ports:
             self.hardware_notice += " · analog types unknown"
@@ -394,10 +470,11 @@ class TraceApp(App[None]):
         self.start_configuration = StartConfiguration(event_catalog)
         self.filter_configuration = FilterConfiguration()
         self.quit_confirmation = QuitConfirm()
+        self.capture_notice = CaptureNotice()
 
     def compose(self) -> ComposeResult:
         with DashboardPanel(id="dashboard"):
-            yield DiagnosticControls(self.ladder_model, self.horizontal_viewport)
+            yield DiagnosticControls(self.ladder_model, self.horizontal_viewport, self.capture)
             yield Static("", id="control-rule")
             yield EntityTitles(self.ladder_model, self.horizontal_viewport)
             yield Static("", id="title-rule")
@@ -416,6 +493,7 @@ class TraceApp(App[None]):
                 ]:
                     yield Button(label, id=button_id)
         yield Static("Resize terminal to at least 80 × 24.\nq = Quit", id="size-warning")
+        yield self.capture_notice
         yield self.sip_details
         yield self.start_configuration
         yield self.filter_configuration
@@ -423,6 +501,18 @@ class TraceApp(App[None]):
 
     def get_default_screen(self) -> Screen[None]:
         return DashboardScreen(id="_default")
+
+    def _display(self, screen: Screen, renderable: RenderableType | None) -> None:
+        notice = self.capture_notice
+        bounds = notice.paint_bounds
+        if (
+            isinstance(renderable, ChopsUpdate) and bounds is not None
+            and notice.is_mounted and screen is notice.screen
+            and any(bounds.overlaps(Region(left, y, right - left, 1))
+                    for y, left, right in renderable.spans)
+        ):
+            renderable = clip_notice_update(renderable)
+        super()._display(screen, renderable)
 
     @property
     def ladder(self) -> LadderView:
@@ -484,8 +574,36 @@ class TraceApp(App[None]):
         self._update_status()
         self.ladder.focus()
         self.set_interval(1 / 30, self.flush_events)
+        if self.preloading:
+            self._preload_worker = self.run_worker(self._preload_input(), name="preload")
         if self.discover:
             self._discovery_worker = self.run_worker(self._discover_hardware(), name="hardware")
+        else:
+            self._discovery_ready.set()
+            self.capture.start()
+
+    def _create_capture_client(self) -> ATAClient:
+        return ATAClient(
+            base_url=self.ata_url,
+            username=os.getenv("ATA_USERNAME", DEFAULT_USERNAME),
+            password=os.getenv("ATA_PASSWORD", DEFAULT_PASSWORD),
+            timeout=3.0,
+        )
+
+    def _capture_changed(self, snapshot: CaptureSnapshot) -> None:
+        if self.is_running and not self._shutting_down and self.query(DiagnosticControls):
+            if self.query_one(DiagnosticControls).apply_capture() and self.query(LadderView):
+                self.ladder.focus(scroll_visible=False)
+
+    def _capture_notify(self, text: str, severity: Severity) -> None:
+        if self.is_running and not self._shutting_down and not self._disable_notifications:
+            self.capture_notice.show(text, severity)
+
+    @on(DiagnosticControls.CaptureRequested)
+    def capture_requested(self, message: DiagnosticControls.CaptureRequested) -> None:
+        message.stop()
+        if self.dashboard_active and not self._shutting_down:
+            self.capture.request(message.action)
 
     def on_resize(self, event: Resize) -> None:
         self.set_class(event.size.width < 80 or event.size.height < 24, "too-small")
@@ -510,12 +628,14 @@ class TraceApp(App[None]):
     def _update_status(self) -> None:
         if not self.is_running or not self.query("#trace-state") or self._shutting_down:
             return
-        state = "Running" if self.tracing else "Stopped"
+        state = "Loading" if self.preloading else "Running" if self.tracing else "Stopped"
         status = self.query_one("#trace-state", Static)
         if status.content != state:
             status.update(state, layout=False)
         status.set_class(self.tracing, "running")
-        self.query_one("#trace-toggle", Button).label = "s=Stop" if self.tracing else "s=Start"
+        toggle = self.query_one("#trace-toggle", Button)
+        toggle.label = "s=Stop" if self.tracing else "s=Start"
+        toggle.disabled = self.preloading
         mode = "Follow" if self.ladder.follow_tail else "Review · End=Follow"
         visible, retained = len(self.ladder_model.events), len(self.event_buffer)
         counts = (
@@ -530,8 +650,10 @@ class TraceApp(App[None]):
             f"{self.notice} Display evaluation pending; edit Filter to recover. {self.projection.error}"
             if self.projection.error else self.notice
         )
+        paths = f"{self.input_path} → {self.path}" if self.input_path is not None else str(self.path)
+        loading = "Loading · " if self.preloading else ""
         self.query_one("#dashboard", DashboardPanel).update_subtitle(
-            f"{counts}{capacity}{pending} · {mode} · {self.hardware_notice} · {self.path}"
+            f"{loading}{counts}{capacity}{pending} · {mode} · {self.hardware_notice} · {paths}"
         )
 
     async def _read_port_status(self) -> PortStatusSnapshot:
@@ -545,9 +667,16 @@ class TraceApp(App[None]):
 
     async def _discover_hardware(self) -> None:
         try:
+            await self._load_hardware()
+        finally:
+            self._discovery_ready.set()
+            self.capture.start()
+
+    async def _load_hardware(self) -> None:
+        try:
             snapshot = await self.status_loader()
         except ATAError:
-            self.hardware_notice = "ATA discovery unavailable; use --model offline"
+            self.hardware_notice = "ATA discovery unavailable; use --no-discovery offline"
             self.notify(self.hardware_notice, severity="warning")
         else:
             self.model_name = snapshot.model
@@ -561,6 +690,26 @@ class TraceApp(App[None]):
             self._resize_content()
         self._update_status()
 
+    async def _configure_syslog(self) -> None:
+        await self._discovery_ready.wait()
+        if self._shutting_down:
+            raise asyncio.CancelledError
+        try:
+            destination = await local_io(lambda: self.destination_resolver(self.ata_url))
+        except OSError:
+            raise TraceSetupError(
+                "Cannot determine this PC's ATA-facing IPv4 address. Check --ata-url and the IPv4 route."
+            ) from None
+        if self._shutting_down:
+            raise asyncio.CancelledError
+        try:
+            await self.capture.enable_syslog(destination)
+        except (ATAError, OSError):
+            raise TraceSetupError(
+                "ATA syslog setup failed. Check the ATA connection and credentials; "
+                "use --no-discovery for local-only tracing."
+            ) from None
+
     async def _consume_events(
         self, ready: asyncio.Event, modules: tuple[EventModuleFactory, ...],
     ) -> None:
@@ -573,16 +722,43 @@ class TraceApp(App[None]):
                 if count % 128 == 0:
                     await asyncio.sleep(0)
 
+    async def _preload_input(self) -> None:
+        assert self.input_path is not None
+        try:
+            modules = self.event_catalog.resolve(self.event_catalog.keys)
+            async with aclosing(self.preload_source(self.input_path, modules=modules)) as stream:
+                async for event in stream:
+                    if isinstance(event, (FXSEvent, SIPEvent)):
+                        self.admit_event(event)
+                        self.preloaded_events += 1
+                    if self.preloaded_events % 128 == 0:
+                        await asyncio.sleep(0)
+            self.notice = (
+                f"Loaded {self.preloaded_events} input events. "
+                "Press s to choose live event types and Start; input stays read-only."
+            )
+        except (OSError, UnicodeError) as error:
+            self.notice = f"Cannot preload input {self.input_path}: {error}. Input left unchanged."
+            if not self._shutting_down:
+                self.notify(self.notice, severity="error")
+        finally:
+            self.preloading = False
+            if not self._shutting_down:
+                self.flush_events()
+                self._update_status()
+
     async def _trace_session(self, modules: tuple[EventModuleFactory, ...]) -> None:
         """Arm the follower before UDP input, and always flush before teardown."""
         receiver: TraceReceiver | None = None
         reader: asyncio.Task[None] | None = None
         monitor: asyncio.Task[None] | None = None
         ready_waiter: asyncio.Task[bool] | None = None
+        setup: asyncio.Task[None] | None = None
         try:
+            await local_io(lambda: validate_live_output(self.input_path, self.path))
             receiver = self.receiver_factory(self.path)
-            await asyncio.to_thread(self.path.parent.mkdir, parents=True, exist_ok=True)
-            await asyncio.to_thread(self.path.touch, exist_ok=True)
+            await local_io(lambda: self.path.parent.mkdir(parents=True, exist_ok=True))
+            await local_io(lambda: self.path.touch(exist_ok=True))
             ready = asyncio.Event()
             reader = asyncio.create_task(self._consume_events(ready, modules))
             ready_waiter = asyncio.create_task(ready.wait())
@@ -591,14 +767,28 @@ class TraceApp(App[None]):
             )
             if reader in done:
                 await reader
-                raise RuntimeError("event follower ended before it became ready")
+                raise TraceSetupError("Event follower ended before it became ready.")
             await receiver.start()
+            monitor = asyncio.create_task(receiver.wait_closed())
+            if self.ata_enabled:
+                self.notice = "Local receiver ready; waiting for ATA syslog setup."
+                self._update_status()
+                setup = asyncio.create_task(self._configure_syslog(), name="ata-syslog-setup")
+                done, _ = await asyncio.wait(
+                    (reader, monitor, setup), return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    await task
+                if reader in done or monitor in done:
+                    raise TraceSetupError("Local acquisition ended during ATA syslog setup.")
             self.notice = "Receiving UDP 514 and following parsed events."
             self._update_status()
-            monitor = asyncio.create_task(receiver.wait_closed())
             done, _ = await asyncio.wait((reader, monitor), return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 await task
+        except TraceSetupError as error:
+            self.notice = str(error)
+            self.notify(self.notice, severity="error")
         except PermissionError:
             self.notice = "Permission denied: check capture-file access and UDP 514 privileges."
             self.notify(self.notice, severity="error")
@@ -606,6 +796,10 @@ class TraceApp(App[None]):
             self.notice = f"Trace stopped: {error}. Check UDP 514 and the capture path."
             self.notify(self.notice, severity="error")
         finally:
+            if setup is not None:
+                if not setup.done():
+                    setup.cancel()
+                await asyncio.gather(setup, return_exceptions=True)
             try:
                 if receiver is not None:
                     await receiver.stop()
@@ -674,8 +868,18 @@ class TraceApp(App[None]):
             except WorkerCancelled:
                 pass
 
+    async def _stop_preload(self) -> None:
+        worker, self._preload_worker = self._preload_worker, None
+        if worker is not None:
+            if not worker.is_finished and not worker.is_cancelled:
+                worker.cancel()
+            try:
+                await worker.wait()
+            except WorkerCancelled:
+                pass
+
     async def action_toggle_trace(self) -> None:
-        if not self.dashboard_active:
+        if not self.dashboard_active or self.preloading or self._shutting_down:
             return
         if self.tracing:
             await self.stop_trace()
@@ -691,7 +895,7 @@ class TraceApp(App[None]):
         message.stop()
         configuration = self.start_configuration
         if (
-            self._shutting_down or self.tracing or not configuration.is_open
+            self._shutting_down or self.tracing or self.preloading or not configuration.is_open
             or message.generation != configuration.generation or not configuration.supported
         ):
             return
@@ -856,16 +1060,25 @@ class TraceApp(App[None]):
 
     async def _quit_confirmed(self, confirmed: bool | None) -> None:
         if confirmed:
+            self._shutting_down = True
+            self.capture_notice.close()
+            self.capture.begin_close()
             await self.stop_trace()
+            await self._stop_preload()
             await self._stop_discovery()
+            await self.capture.close()
             await self.projection.close()
             self._shutting_down = True
             self.exit()
 
     async def on_unmount(self) -> None:
         self._shutting_down = True
+        self.capture_notice.close()
+        self.capture.begin_close()
         await self.stop_trace()
+        await self._stop_preload()
         await self._stop_discovery()
+        await self.capture.close()
         await self.projection.close()
 
     def action_pan(self, amount: int) -> None:

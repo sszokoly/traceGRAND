@@ -75,6 +75,16 @@ _PORT_STATUS_FIELDS_BY_MODEL = {
         "P4924",
         "sip_port_3",
     ),
+    "HT818": tuple(
+        field
+        for port in range(8)
+        for field in (
+            f"P{4901 + port}",
+            f"P{4060 + port}",
+            f"P{4921 + port}",
+            f"sip_port_{port}",
+        )
+    ),
 }
 _FALLBACK_PORT_STATUS_FIELDS = tuple(
     dict.fromkeys(field for fields in _PORT_STATUS_FIELDS_BY_MODEL.values() for field in fields)
@@ -300,7 +310,11 @@ class ATAClient:
         self._require_success(payload)
 
     async def port_status(self) -> PortStatusSnapshot:
-        """Return an immutable raw port-status snapshot for the current ATA."""
+        """Return immutable, unnormalized firmware fields and model metadata.
+
+        Verified profiles include all eight HT818/HT818V2 ports. Registration
+        interpretation belongs to callers; unknown returned fields are retained.
+        """
         base_info = await self._post_form("/cgi-bin/api-get_system_base_info", {})
         model = self._model_from_payload(base_info)
         values = await self._values_get(self._port_status_fields(model))
@@ -467,8 +481,10 @@ class ATAClient:
 
     async def _get_json(self, path: str) -> dict[str, Any]:
         """GET an authenticated ATA endpoint and return its decoded JSON response."""
-        await self._ensure_session()
-        return await self._request_json("GET", path, authenticated=True)
+        token = await self._ensure_session()
+        return await self._request_json(
+            "GET", path, params={"session_token": token}, authenticated=True
+        )
 
     async def _values_get(self, fields: tuple[str, ...]) -> dict[str, Any]:
         """Return ATA configuration values for the requested field identifiers."""
@@ -489,13 +505,16 @@ class ATAClient:
         path: str,
         *,
         data: Mapping[str, str] | None = None,
+        params: Mapping[str, str] | None = None,
         authenticated: bool,
     ) -> dict[str, Any]:
         """Perform one ATA request and decode its JSON object response."""
         if self._closed:
             raise RuntimeError("ATAClient is closed")
         try:
-            response = await self._client.request(method, self._url(path), data=data)
+            response = await self._client.request(
+                method, self._url(path), data=data, params=params
+            )
         except httpx2.HTTPError:
             raise ATAConnectionError("ATA request failed") from None
 

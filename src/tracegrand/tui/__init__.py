@@ -4,6 +4,14 @@ import argparse
 from pathlib import Path
 
 from .app import TraceApp
+from .registration import positive_seconds
+
+
+def _update_seconds(value: str) -> float:
+    try:
+        return positive_seconds(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def main() -> None:
@@ -14,8 +22,9 @@ def main() -> None:
     parser.add_argument("--model", help="Hardware layout override (skip discovery), e.g. HT818V2.")
     parser.add_argument("--primary", help="Primary SIP server IP; otherwise learn peers from events.")
     parser.add_argument("--failover", help="Optional failover SIP server IP.")
-    parser.add_argument("--ata-url", help="ATA base URL for hardware discovery and capture controls, plus trace syslog setup.")
+    parser.add_argument("--ata-url", help="ATA base URL for hardware discovery and capture controls, plus registration and trace syslog setup.")
     parser.add_argument("--no-discovery", action="store_true", help="Disable all ATA access, including capture controls.")
+    parser.add_argument("--update-secs", type=_update_seconds, default=None, help="FXS registration refresh interval in positive seconds (default: global UPDATE_SECS, initially 10); only polls while tracing.")
     args = parser.parse_args()
     TraceApp(
         args.output,
@@ -25,6 +34,7 @@ def main() -> None:
         failover=args.failover,
         discover=not args.no_discovery,
         ata_url=args.ata_url,
+        update_secs=args.update_secs,
     ).run()
 
 

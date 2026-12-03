@@ -53,6 +53,13 @@ from .acquisition import (
     TraceSetupError, discover_syslog_destination, local_io, validate_live_output,
 )
 from .viewport import HorizontalViewport, PaneGeometry
+from .registration import (
+    RegistrationController, RegistrationSnapshot, RegistrationStatusRow, positive_seconds,
+)
+
+
+UPDATE_SECS = 10
+PORT_STATUS_TIMEOUT_SECS = 3
 
 
 class EventSource(Protocol):
@@ -373,7 +380,7 @@ class TraceApp(App[None]):
     Screen { background: $background; color: $foreground; }
     DashboardScreen { layers: base capture-notice sip-details trace-start trace-filter trace-quit; }
     #dashboard { height: 1fr; border: round $primary; }
-    #control-rule, #title-rule, #body-rule { height: 1; color: $primary; }
+    #control-rule, #registration-rule, #title-rule, #body-rule { height: 1; color: $primary; }
     #menu { height: 1; background: $foreground; color: $background; }
     #trace-state { width: 12; height: 1; content-align: center middle; text-style: bold; background: $error; color: $trace-stopped-text; }
     #trace-state.running { background: $success; color: $trace-running-text; }
@@ -411,6 +418,7 @@ class TraceApp(App[None]):
         failover: str | None = None,
         discover: bool = True,
         ata_url: str | None = None,
+        update_secs: float | None = None,
         source: EventSource = follow_capture,
         preload_source: PreloadSource = read_capture,
         receiver_factory: ReceiverFactory = create_receiver,
@@ -420,7 +428,11 @@ class TraceApp(App[None]):
         max_events: int | None = None,
         event_catalog: EventCatalog = EVENT_CATALOG,
     ) -> None:
+        interval = positive_seconds(UPDATE_SECS if update_secs is None else update_secs)
+        status_timeout = positive_seconds(PORT_STATUS_TIMEOUT_SECS)
         super().__init__()
+        self.update_secs = interval
+        self.port_status_timeout_secs = status_timeout
         self.path = path
         self.input_path = input_path
         self.preload_source = preload_source
@@ -460,6 +472,10 @@ class TraceApp(App[None]):
             capture_client_factory or self._create_capture_client,
             enabled=discover, changed=self._capture_changed, notify=self._capture_notify,
         )
+        self.registration = RegistrationController(
+            self.capture.read_port_status, lambda: self.ladder_model.ports,
+            interval=interval, timeout=status_timeout, changed=self._registration_changed,
+        )
         self.notice = "Press s to choose event types and confirm Start. End=Follow."
         if self.preloading:
             self.notice = f"Loading syslog input: {self.input_path}."
@@ -476,6 +492,10 @@ class TraceApp(App[None]):
         with DashboardPanel(id="dashboard"):
             yield DiagnosticControls(self.ladder_model, self.horizontal_viewport, self.capture)
             yield Static("", id="control-rule")
+            yield RegistrationStatusRow(
+                self.ladder_model, self.horizontal_viewport, self.registration,
+            )
+            yield Static("", id="registration-rule")
             yield EntityTitles(self.ladder_model, self.horizontal_viewport)
             yield Static("", id="title-rule")
             yield LadderView(self.ladder_model, self.horizontal_viewport, admit=self.append_events)
@@ -599,6 +619,10 @@ class TraceApp(App[None]):
         if self.is_running and not self._shutting_down and not self._disable_notifications:
             self.capture_notice.show(text, severity)
 
+    def _registration_changed(self, snapshot: RegistrationSnapshot) -> None:
+        if self.is_running and not self._shutting_down and self.query(RegistrationStatusRow):
+            self.query_one(RegistrationStatusRow).apply_snapshot()
+
     @on(DiagnosticControls.CaptureRequested)
     def capture_requested(self, message: DiagnosticControls.CaptureRequested) -> None:
         message.stop()
@@ -621,8 +645,9 @@ class TraceApp(App[None]):
         self.ladder.configure_viewport(PaneGeometry.for_window(max(80, self.size.width)))
         self.query_one(DiagnosticControls).apply_viewport()
         self.query_one(EntityTitles).refresh()
+        self.query_one(RegistrationStatusRow).refresh()
         self.ladder.refresh()
-        for rule in ("control-rule", "title-rule", "body-rule"):
+        for rule in ("control-rule", "registration-rule", "title-rule", "body-rule"):
             self.query_one(f"#{rule}", Static).update("─" * max(0, self.size.width - 2))
 
     def _update_status(self) -> None:
@@ -783,6 +808,7 @@ class TraceApp(App[None]):
                     raise TraceSetupError("Local acquisition ended during ATA syslog setup.")
             self.notice = "Receiving UDP 514 and following parsed events."
             self._update_status()
+            self.registration.start(trace_ready=True, ata_enabled=self.ata_enabled)
             done, _ = await asyncio.wait((reader, monitor), return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 await task
@@ -796,6 +822,7 @@ class TraceApp(App[None]):
             self.notice = f"Trace stopped: {error}. Check UDP 514 and the capture path."
             self.notify(self.notice, severity="error")
         finally:
+            await self.registration.stop()
             if setup is not None:
                 if not setup.done():
                     setup.cancel()
@@ -848,6 +875,7 @@ class TraceApp(App[None]):
                 self._update_status()
 
     async def stop_trace(self) -> None:
+        self.registration.begin_stop()
         worker, self._trace_worker = self._trace_worker, None
         if worker is not None:
             if not worker.is_cancelled:
@@ -856,6 +884,7 @@ class TraceApp(App[None]):
                 await worker.wait()
             except WorkerCancelled:
                 pass
+        await self.registration.stop()
         self.tracing = False
 
     async def _stop_discovery(self) -> None:

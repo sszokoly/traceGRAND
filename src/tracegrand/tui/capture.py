@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 from typing import Literal, Protocol
 from uuid import uuid4
 
-from ..ata import ATAError, CaptureState
+from ..ata import ATAError, CaptureState, PortStatusSnapshot
 
 
 CaptureAction = Literal["start", "stop", "download"]
@@ -33,6 +33,7 @@ class CaptureClient(Protocol):
     async def packet_capture_stop(self) -> None: ...
     async def packet_capture_delete(self) -> None: ...
     async def packet_capture_download(self, destination: str | Path) -> Path: ...
+    async def port_status(self) -> PortStatusSnapshot: ...
     async def syslog_enable(
         self, destination: str, *, level: str = "DEBUG", include_sip: bool = True,
     ) -> None: ...
@@ -269,6 +270,31 @@ class CaptureController:
                     raise
         finally:
             self._update(configuring_syslog=False)
+
+    async def read_port_status(self, timeout: float) -> PortStatusSnapshot | None:
+        """Observe registration with the owned session, not capture presentation.
+
+        None means offline or deferred behind an admitted action/configuration,
+        not a failed observation. Lock wait is outside the overall HTTP deadline.
+        A failed/cancelled read discards only its uncertain session under the lock;
+        no capture state, notice, or mutating request is changed or replayed.
+        The trace owns cancellation/await of this call before final client close.
+        """
+        self._check_open()
+        if not self.snapshot.enabled or self.snapshot.busy or self.snapshot.configuring_syslog:
+            return None
+        async with self._lock:
+            self._check_open()
+            if self.snapshot.busy or self.snapshot.configuring_syslog:
+                return None
+            try:
+                async with asyncio.timeout(timeout):
+                    snapshot = await self._connection().port_status()
+                    self._check_open()
+                    return snapshot
+            except (ATAError, OSError, TimeoutError, asyncio.CancelledError):
+                await self._discard_client()
+                raise
 
     def start(self) -> None:
         """Begin read-only polling once optional hardware discovery has settled."""

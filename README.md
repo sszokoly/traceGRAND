@@ -90,6 +90,46 @@ automatically stop or delete ATA packet capture. An unfinished download is
 cancelled without remote deletion; completed local ZIPs are retained.
 Cancelling Quit leaves tracing and any pending capture action running.
 
+## FXS registration status
+
+The one-line registration row sits between the diagnostic controls and the
+two-line entity titles. Its indicators stay centered on the corresponding
+FXS columns while panning or resizing.
+
+- Green means the ATA reports `Registered`; grey means `Not Registered`.
+- While tracing is stopped or starting, indicators are **blank**. The row
+  and separators stay in place. Preloading an input file does not poll or
+  display historical registration.
+- Polling starts only after live UDP/follower readiness and successful ATA
+  syslog setup. The first result is requested immediately; until it completes,
+  indicators remain blank.
+- A failed or timed-out observation while tracing shows **red literal `N/A`
+  text, without a circle**, centered on its FXS column. A later successful poll restores
+  green/grey. Waiting for another device operation is not itself a failure.
+- Stop cancels and awaits registration polling and clears its indicators.
+  Packet-capture polling remains independent and keeps its existing interval.
+
+```sh
+tracegrand-tui --update-secs 5
+python -m tracegrand.tui --update-secs 2.5
+```
+
+Without `--update-secs`, the default comes from global `UPDATE_SECS = 10` in
+`src/tracegrand/tui/app.py`. Positive, finite fractional seconds are accepted.
+The delay is measured after each completed attempt, so slow reads never
+create overlapping or catch-up polls. Global `PORT_STATUS_TIMEOUT_SECS = 3`
+in the same file bounds the complete status observation, including any
+authentication and status HTTP requests, but not waiting for the shared
+device-operation lock. A failed registration read does not stop syslog
+tracing or replay any device mutation.
+
+Registration shares the existing ATA session and lock with capture/syslog
+setup. `--model` alone still permits registration when tracing is ready;
+`--no-discovery` disables all ATA access and keeps the row blank even during
+local tracing. Only known FXS entities receive indicators; SIP, ATA, FXO,
+and unidentified analog entities remain unmarked. HT818/HT818V2 status
+retrieval covers all eight ports without changing raw firmware fields.
+
 ## Syslog input and live tracing
 
 An optional positional filename is **read-only input**, parsed from the

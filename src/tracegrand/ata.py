@@ -210,11 +210,11 @@ class ATAClient:
         return self._capture_state_from_payload(payload)
 
     async def packet_capture_start(self) -> None:
-        """Start packet capture using the ATA's configured capture option."""
+        """Start packet capture with secret-key information disabled."""
         await self._packet_capture_command(start=True)
 
     async def packet_capture_stop(self) -> None:
-        """Stop an active packet capture."""
+        """Stop capture while preserving its current secret-key option."""
         await self._packet_capture_command(start=False)
 
     async def packet_capture_delete(self) -> None:
@@ -225,13 +225,25 @@ class ATAClient:
     async def packet_capture_download(
         self, destination: str | Path
     ) -> Path:
-        """Stream the available packet capture to ``destination`` atomically."""
+        """Stream original ATA bytes to ``destination`` atomically.
+
+        No dashboard validation, extraction, serial naming, public read grant,
+        or automatic Delete is performed by this raw-download API.
+        """
         state = await self.packet_capture_status()
         if not state.exists:
             raise ATACaptureUnavailableError("ATA packet capture is unavailable")
         return await self._download(
             "/cgi-bin/download_pcap", Path(destination), "packet capture"
         )
+
+    async def system_serial_number(self) -> str:
+        """Read the nonblank System Info serial without changing ATA settings."""
+        values = await self._values_get(("serial_number",))
+        serial = values.get("serial_number")
+        if not isinstance(serial, str) or not serial.strip():
+            raise ATAProtocolError("ATA did not return a valid system serial number")
+        return serial
 
     async def fxs_recording_status(self) -> FXSRecordingState:
         """Return current FXS recording activity and file availability."""
@@ -380,10 +392,12 @@ class ATAClient:
 
     async def _packet_capture_command(self, *, start: bool) -> None:
         """Send the ATA packet-capture start or stop command."""
-        values = await self._values_get(("P22419",))
-        capture_option = values.get("P22419")
-        if not isinstance(capture_option, str):
-            raise ATAProtocolError("ATA did not return packet-capture settings")
+        capture_option = "0"
+        if not start:
+            values = await self._values_get(("P22419",))
+            capture_option = values.get("P22419")
+            if not isinstance(capture_option, str):
+                raise ATAProtocolError("ATA did not return packet-capture settings")
         payload = await self._post_form(
             "/cgi-bin/api-pcap",
             {

@@ -20,24 +20,128 @@ async def save_capture():
 ```
 
 Direct API downloads stream the original bytes atomically to the supplied
-destination and never automatically delete the ATA copy. Direct Start/Stop
-also retain their existing behavior and preserve the ATA's capture setting.
+destination. They do not validate/extract PCAP contents, choose serial-based
+names, grant public read access, or automatically delete the ATA copy.
 
-## Saved capture ZIPs
+`packet_capture_start()` selects **With Secret Key Information = No**
+(`P22419="0"`). Stop reads and preserves the current option. These commands
+remain independent of explicit Delete and do not replay uncertain mutations.
+The option controls inclusion of TLS-analysis key information, not ZIP
+password protection; disabling it is not proof that a damaged download was
+encrypted.
 
-The dashboard saves the ATA's **original ZIP unchanged** in `captures/` relative
-to the directory where you launched it. It creates that directory as needed
-and uses names such as `capture-<UTC timestamp>-<unique suffix>.zip`; existing
-archives are never overwritten. Nothing is extracted or converted.
+`await ata.system_serial_number()` reads the device's System Info serial
+through authenticated `api.values.get` using the existing session. It returns
+the nonblank firmware string unchanged or raises a documented ATA client
+error; it does not change device settings. The browser's `/status/systemInfo`
+route is not treated as a data API.
 
-`Download started` appears when the transfer begins. Download streams into
-private staging and publishes a complete local ZIP before requesting remote
-Delete. A failed or cancelled transfer does **not** delete the ATA capture.
-If remote cleanup fails or capture has resumed, the saved ZIP is retained and
-a warning identifies its path. The dashboard rechecks ATA status rather than
-pretending remote deletion succeeded. Do not use Web capture controls and
+## Saved PCAPs
+
+The dashboard publishes **PCAP only** in `captures/` relative to the directory
+where you launched it, creating that directory as needed. It reads the ATA's
+System Info serial and samples computer-local export time when the validated
+capture is ready for publication under the permission policy described below:
+
+```text
+captures/<serial>_<YYYYmmdd@HHMMSS>.pcap
+captures/35400882A4_20261202@204550.pcap
+```
+
+There is no UTC substitution, invented serial, random/microsecond component,
+or collision suffix. A normal file at the exact generated name is overwritten
+by **atomic replacement**, never early truncation or a copy/delete fallback.
+Pre-publication failure preserves the earlier file's bytes and mode.
+Successful replacement carries the prepared PCAP's permissions, not the old
+inode's mode. Same-second or repeated-local-time collisions irreversibly
+replace the earlier export; there is no versioned backup or power-loss recovery
+guarantee. Differently named captures, old ZIPs, and logs remain untouched.
+
+`Download started` appears when transfer begins. A ZIP is owned temporary
+input, not a second successful export artifact. Remote Delete is eligible only
+after PCAP publication, this operation's temporary cleanup, and a fresh
+stopped/available status check. Failed or cancelled pre-publication work does
+**not** delete the ATA capture. Post-publication local/remote cleanup failure
+retains the PCAP and reports its path. Do not use Web capture controls and
 dashboard capture controls concurrently: the ATA has no verified conditional
 Delete operation to protect against an external file replacement.
+
+## Accepted capture contents
+
+Dashboard export accepts complete **classic PCAP 2.4**, including both byte
+orders and microsecond/nanosecond timestamps, either directly or inside a
+regular single-disk stored/DEFLATE ZIP. Header-only zero-packet captures are
+valid. Names and capture signatures identify candidates; exactly one complete
+classic PCAP must be present. Extra or malformed capture candidates are not
+silently ignored.
+
+The entire ZIP is checked, including CRC/decompression of discarded auxiliary
+files. Only the PCAP is published: ordinary metadata and separate TLS key-log
+files are not exported. PCAPNG, ZIP64, multi-disk archives, encrypted entries,
+unsupported compression, unsafe paths/links/special files, corrupt/truncated
+data, ambiguous captures, and HTML/JSON responses fail safely. Export never
+asks for an archive password or renames arbitrary bytes to `.pcap`.
+
+Dashboard limits are **256 entries**, **1 MiB** of central-directory metadata,
+and **512 MiB** of cumulative actual expanded output, including auxiliaries.
+Processing uses **64 KiB** chunks; plain PCAP preparation has the same output
+limit. Limit failures retain the ATA copy and preserve an earlier local
+destination. Completed failed input is retained for diagnosis when storage
+permits, privately on POSIX and with Windows default/inherited permissions.
+Incomplete transfer and extraction output is cleaned. These dashboard limits
+and validation rules do not apply to the direct raw-download API.
+
+## Failed export inputs and cancellation
+
+A complete raw input that fails before publication is retained for diagnosis,
+when storage permits, at a path such as
+`captures/.failed-captures/<operation-id>/download.bin`. The notice identifies
+the failure stage and `Input retained: <path>` without printing response bodies,
+payloads, credentials, or tokens. This raw evidence is **not** a successful
+public PCAP. POSIX diagnostic storage is private. Windows diagnostic files
+keep default/inherited permissions, with no Windows privacy guarantee.
+No automatic retention purge is performed; review and remove unneeded
+diagnostic inputs yourself.
+
+If diagnostic-directory creation or relocation fails, the complete input
+stays in its owned `.capture-*` staging location when possible, under the same
+platform permission policy, and the storage/retention limitation is reported.
+Earlier captures are never evicted
+to make space, and the ATA copy is retained. Incomplete transfers and partial
+extraction are cleaned where possible. A temporary-cleanup failure after
+publication keeps the PCAP but prevents remote Delete for that operation,
+even if a later local cleanup retry succeeds.
+
+Cancellation signals cooperative workers between chunks and before
+replacement, then waits for already-dispatched work to settle. Before commit,
+the preceding destination survives; if atomic replacement committed, the
+new complete PCAP survives. A replacement already in flight is not rolled
+back over another writer's result. Complete pre-publication cancelled input
+can still be retained under that policy; an unfinished stream is not a
+diagnostic capture. Shutdown never starts a subsequent remote Stop or Delete or emits
+late UI updates.
+
+## Capture file access
+
+Dashboard PCAP exports use owned staging. On POSIX, directories are `0700`
+and raw/prepared files start at `0600`. Raw downloads and failed-input
+diagnostics never receive the POSIX public PCAP read grant.
+
+Before publication, the prepared POSIX PCAP receives **`a+r`**, preserving
+other mode bits (`0600` normally becomes `0644`). No execute rights are added,
+ownership stays unchanged, and the exporter does not broaden parent-directory
+access. Restrictive parent traversal may still limit access.
+
+Windows keeps default/inherited permissions for staging, raw input, PCAPs,
+and diagnostics. The exporter does not inspect or modify Windows ACLs or
+emulate read access with mode/read-only-attribute changes. No Windows ACL
+support is required. No public-readability or diagnostic-privacy guarantee
+applies on Windows; access depends on the existing filesystem policy.
+
+Captures can contain sensitive traffic. The final POSIX PCAP intentionally
+becomes readable to other local users where directory access permits it.
+Required POSIX mode support must succeed before publication; an unsupported
+or failed mode operation preserves the preceding local destination and ATA copy.
 
 ## Dashboard capture controls
 
@@ -49,17 +153,23 @@ python -m tracegrand.tui --ata-url http://192.168.2.1
 The `Capture` heading is above the packet-capture toggle. The dashboard polls
 ATA status rather than guessing from button clicks. The existing `ATA_URL`,
 `ATA_USERNAME`, and `ATA_PASSWORD` environment settings also apply.
+Only verified `Idle` (stopped) and `Capturing` states enable controls;
+unrecognized states are unavailable, not assumed stopped.
 
-- Blue `Start` starts packet capture. **It first deletes an existing ATA
+- Blue `Start` selects **With Secret Key Information = No** (`P22419="0"`)
+  regardless of the previous option. **It first deletes an existing ATA
   capture**, if available, so download anything you need to keep first.
   Confirmed success shows red `Stop` and `Capture started` at bottom right.
 - Red `Stop` stops packet capture, returns to blue `Start`, and shows
   `Capture stopped` at bottom right. Download becomes blue only when the ATA
   reports an available stopped capture.
-- Download is grey/disabled when no archive exists, status is unknown, an
+- Download is grey/disabled when no capture file exists, status is unknown, an
   action is busy, or capture is running. It never automatically stops capture.
-  A successful download follows the save-before-delete workflow above and
-  returns Download to grey after remote absence is confirmed.
+  `Download started` precedes transfer; `Saved PCAP: <path>` identifies a
+  committed export. Download follows the PCAP-only save-before-delete workflow
+  above and returns to grey after remote absence is confirmed. Cleanup
+  warnings identify the saved PCAP, not a ZIP; pre-publication failures report
+  their stage and any retained-input path without claiming a save or privacy.
 
 Capture notices stay at the bottom right without reflowing the dashboard.
 A new capture message replaces the previous one and restarts its three-second
@@ -86,8 +196,11 @@ disable capture status/actions or trace syslog setup. `--no-discovery` also disa
 The same options work with `python -m tracegrand.tui`.
 
 Confirming Quit closes local workers and HTTP resources but does **not**
-automatically stop or delete ATA packet capture. An unfinished download is
-cancelled without remote deletion; completed local ZIPs are retained.
+automatically stop or delete ATA packet capture. Incomplete work is cancelled
+and awaited; completed local PCAPs are retained. Complete pre-publication
+input follows the diagnostic retention rules above. No later remote cleanup
+is started. An already-dispatched Delete may have executed; its uncertain
+outcome is not replayed or described as a retained ATA copy.
 Cancelling Quit leaves tracing and any pending capture action running.
 
 ## FXS registration status

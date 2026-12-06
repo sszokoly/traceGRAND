@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+import errno
+from functools import cache
+import os
 from pathlib import Path
 import re
 from typing import Final
@@ -84,6 +89,221 @@ _MONTH_DAYS: Final = {
     b"Nov": 30,
     b"Dec": 31,
 }
+_WINDOWS: Final = os.name == "nt"
+# INVALID_FUNCTION, NOT_SUPPORTED, CALL_NOT_IMPLEMENTED, INVALID_LEVEL.
+_UNSUPPORTED_NAMESPACE_ERRORS: Final = frozenset((1, 50, 120, 124))
+
+
+class _UnsupportedCaptureNamespace(Exception):
+    """An extended namespace request was rejected before it changed any entry."""
+
+    def __init__(self, error: OSError) -> None:
+        self.error = error
+        super().__init__(str(error))
+
+
+class _WindowsCaptureIO:
+    """Lazy Win32 bindings shared by the receiver and its live-file follower.
+
+    Keep these primitives here so direct source-file receiver execution needs
+    no sibling-module imports. No Windows library is loaded until first use.
+    """
+
+    def __init__(self) -> None:
+        import ctypes
+        import msvcrt
+
+        self._ctypes = ctypes
+        self._crt = msvcrt
+        kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+        self._create = kernel.CreateFileW
+        self._create.argtypes = (
+            ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        )
+        self._create.restype = ctypes.c_void_p
+        self._close = kernel.CloseHandle
+        self._close.argtypes = (ctypes.c_void_p,)
+        self._close.restype = ctypes.c_int32
+        self._set_info = kernel.SetFileInformationByHandle
+        self._set_info.argtypes = (
+            ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32,
+        )
+        self._set_info.restype = ctypes.c_int32
+
+        class RenameInfo(ctypes.Structure):
+            _fields_ = (
+                ("Flags", ctypes.c_uint32),
+                ("RootDirectory", ctypes.c_void_p),
+                ("FileNameLength", ctypes.c_uint32),
+                ("FileName", ctypes.c_uint16 * 1),
+            )
+
+        self._rename_info = RenameInfo
+
+    def _error(self, path: str | os.PathLike[str]) -> OSError:
+        """Snapshot the calling thread's native error before any cleanup."""
+        error = getattr(self._ctypes, "WinError")(getattr(self._ctypes, "get_last_error")())
+        error.filename = os.fspath(path)
+        return error
+
+    def open_handle(
+        self,
+        path: str | os.PathLike[str],
+        access: int,
+        attributes: int = 0x80,
+    ) -> int:
+        """Open an existing entry with read/write/delete sharing, not creation."""
+        handle = self._create(
+            os.fspath(path), access, 0x1 | 0x2 | 0x4, None, 3, attributes, None,
+        )
+        if handle is None or handle == self._ctypes.c_void_p(-1).value:
+            raise self._error(path)
+        return handle
+
+    def close_handle(self, handle: int, path: str | os.PathLike[str]) -> None:
+        if not self._close(handle):
+            raise self._error(path)
+
+    @contextmanager
+    def _management_handle(
+        self, path: str | os.PathLike[str],
+    ) -> Generator[int, None, None]:
+        # DELETE access; operate on the directory entry, not a symlink target.
+        handle = self.open_handle(path, 0x00010000, 0x80 | 0x00200000)
+        try:
+            yield handle
+        except BaseException as error:
+            try:
+                self.close_handle(handle, path)
+            except OSError:
+                if isinstance(error, _UnsupportedCaptureNamespace):
+                    raise  # Never negotiate a fallback with an unsettled handle.
+                pass
+            raise
+        else:
+            self.close_handle(handle, path)
+
+    def _set_namespace_info(
+        self,
+        handle: int,
+        kind: int,
+        buffer: object,
+        size: int,
+        path: Path,
+    ) -> None:
+        if not self._set_info(handle, kind, buffer, size):
+            error = self._error(path)
+            # Do not interpret generic INVALID_PARAMETER (87), access denial,
+            # or a sharing violation as proof that an extension is unavailable.
+            if getattr(error, "winerror", None) in _UNSUPPORTED_NAMESPACE_ERRORS:
+                raise _UnsupportedCaptureNamespace(error) from error
+            raise error
+
+    def replace_capture(self, source: Path, destination: Path) -> None:
+        """Atomically replace an archive, including an open delete-sharing target."""
+        ctypes = self._ctypes
+        encoded = os.path.abspath(destination).encode("utf-16-le", errors="surrogatepass")
+        buffer = ctypes.create_string_buffer(ctypes.sizeof(self._rename_info) + len(encoded))
+        info = self._rename_info.from_buffer(buffer)
+        info.Flags = 0x1 | 0x2  # REPLACE_IF_EXISTS | POSIX_SEMANTICS.
+        info.RootDirectory = None
+        info.FileNameLength = len(encoded)
+        ctypes.memmove(
+            ctypes.addressof(buffer) + self._rename_info.FileName.offset, encoded, len(encoded),
+        )
+        with self._management_handle(source) as handle:
+            # FileRenameInfoEx.
+            self._set_namespace_info(handle, 22, buffer, ctypes.sizeof(buffer), source)
+
+    def unlink_archive(self, path: Path) -> None:
+        """Remove an archive name while existing delete-sharing readers drain it."""
+        ctypes = self._ctypes
+        flags = ctypes.c_uint32(0x1 | 0x2)  # DELETE | POSIX_SEMANTICS, not IGNORE_READONLY.
+        with self._management_handle(path) as handle:
+            # FileDispositionInfoEx.
+            self._set_namespace_info(handle, 21, ctypes.byref(flags), ctypes.sizeof(flags), path)
+
+    def open_reader(self, path: str, flags: int) -> int:
+        """Transfer one read-only Win32 handle to a non-inheritable CRT fd."""
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+            raise ValueError("live capture opener requires read-only existing files")
+        handle = self.open_handle(path, 0x80000000)  # GENERIC_READ, not DELETE.
+        try:
+            descriptor = getattr(self._crt, "open_osfhandle")(
+                handle,
+                os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0),
+            )
+        except BaseException:
+            try:
+                self.close_handle(handle, path)
+            except OSError:
+                pass  # Preserve the conversion failure, not a cleanup error.
+            raise
+        try:
+            os.set_inheritable(descriptor, False)
+        except BaseException:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+            raise
+        return descriptor
+
+
+@cache
+def _windows_capture_io() -> _WindowsCaptureIO:
+    return _WindowsCaptureIO()
+
+
+def _windows_read_opener(path: str, flags: int) -> int:
+    """An ordinary binary-open-compatible opener that permits Windows rotation."""
+    return _windows_capture_io().open_reader(path, flags)
+
+
+def _replace_capture(source: Path, destination: Path) -> None:
+    if _WINDOWS:
+        try:
+            _windows_capture_io().replace_capture(source, destination)
+        except _UnsupportedCaptureNamespace:
+            pass  # The management handle has closed; no entry was changed.
+        else:
+            return
+    source.replace(destination)
+
+
+def _unlink_archive(path: Path) -> None:
+    if _WINDOWS:
+        try:
+            _windows_capture_io().unlink_archive(path)
+        except _UnsupportedCaptureNamespace:
+            path.unlink()
+            # Traditional Windows deletion can succeed but leave the name
+            # pending while a reader is open. Do not silently exceed retention.
+            with os.scandir(path.parent) as entries:
+                if any(entry.name == path.name for entry in entries):
+                    raise OSError(errno.EBUSY, "archive name remains pending after pruning", str(path))
+        else:
+            return
+    else:
+        path.unlink()
+
+
+async def _settle_capture_task[T](task: asyncio.Task[T]) -> T:
+    """Finish owned capture I/O before propagating even repeated cancellation."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            break
+    if cancelled:
+        if not task.cancelled():
+            task.exception()
+        raise asyncio.CancelledError
+    return task.result()
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +399,32 @@ class SyslogReceiverError(Exception):
     """Base class for receiver lifecycle and persistence failures."""
 
 
+def _capture_failure(
+    operation: str,
+    path: Path,
+    error: OSError,
+    *,
+    destination: Path | None = None,
+) -> SyslogReceiverError:
+    """Describe only local operation/path/OS metadata, never captured contents."""
+    location = f"'{path}'"
+    if destination is not None:
+        location += f" -> '{destination}'"
+    codes = []
+    if error.errno is not None:
+        codes.append(f"errno={error.errno}")
+    winerror = getattr(error, "winerror", None)
+    if winerror is not None:
+        codes.append(f"WinError={winerror}")
+    diagnostics = f" ({', '.join(codes)})" if codes else ""
+    reason = (error.strerror or str(error) or type(error).__name__).strip()
+    failure = SyslogReceiverError(
+        f"UDP syslog {operation} failed: {location}{diagnostics}: {reason}"
+    )
+    failure.__cause__ = error
+    return failure
+
+
 class SyslogReceiverOverflowError(SyslogReceiverError):
     """Raised when UDP receipt exceeds the configured bounded writer queue."""
 
@@ -267,6 +513,7 @@ class SyslogReceiver:
         )
         self._transport: asyncio.DatagramTransport | None = None
         self._writer_task: asyncio.Task[None] | None = None
+        self._finish_task: asyncio.Task[None] | None = None
         self._closed = asyncio.Event()
         self._failure: SyslogReceiverError | None = None
         self._stopping = False
@@ -333,10 +580,7 @@ class SyslogReceiver:
             self._transport.close()
             self._transport = None
 
-        if self._writer_task is not None and not self._writer_task.done():
-            await self._queue.put(_STOP)
-            await self._writer_task
-        self._closed.set()
+        await _settle_capture_task(self._begin_finish())
 
     async def wait_closed(self) -> None:
         """Wait for normal stop or raise the receiver's terminal failure."""
@@ -376,34 +620,52 @@ class SyslogReceiver:
 
     async def _write_datagrams(self) -> None:
         """Write accepted datagrams in queue order until stopped or failed."""
+        stream = None
+        failure = None
+        operation = "capture-file size check"
         try:
             current_bytes = self._existing_capture_size()
+            operation = "capture-file open"
             stream = await aiofiles.open(self.capture_path, "ab")
-            try:
-                while True:
-                    item = await self._queue.get()
-                    try:
-                        if item is _STOP:
-                            return
-                        assert isinstance(item, _CaptureItem)
-                        contents = _format_capture_item(item)
-                        record = contents if contents.endswith(b"\n") else contents + b"\n"
-                        if self._should_rotate(current_bytes, len(record)):
-                            await stream.flush()
-                            await stream.close()
-                            self._rotate_capture()
-                            current_bytes = 0
-                            stream = await aiofiles.open(self.capture_path, "ab")
-                        await stream.write(record)
+            while True:
+                item = await self._queue.get()
+                try:
+                    if item is _STOP:
+                        return
+                    assert isinstance(item, _CaptureItem)
+                    contents = _format_capture_item(item)
+                    record = contents if contents.endswith(b"\n") else contents + b"\n"
+                    if self._should_rotate(current_bytes, len(record)):
+                        operation = "capture-file flush"
                         await stream.flush()
-                        current_bytes += len(record)
-                        self.persisted += 1
-                    finally:
-                        self._queue.task_done()
-            finally:
-                await stream.close()
-        except OSError:
-            self._fail(SyslogReceiverError("UDP syslog capture-file write failed"))
+                        operation = "capture-file close"
+                        await stream.close()
+                        stream = None
+                        self._rotate_capture()
+                        current_bytes = 0
+                        operation = "active-capture reopen"
+                        stream = await aiofiles.open(self.capture_path, "ab")
+                    operation = "capture-file write"
+                    await stream.write(record)
+                    operation = "capture-file flush"
+                    await stream.flush()
+                    current_bytes += len(record)
+                    self.persisted += 1
+                finally:
+                    self._queue.task_done()
+        except SyslogReceiverError as error:
+            failure = error
+        except OSError as error:
+            failure = _capture_failure(operation, self.capture_path, error)
+        finally:
+            if stream is not None and not stream.closed:
+                try:
+                    await stream.close()
+                except OSError as error:
+                    if failure is None:
+                        failure = _capture_failure("capture-file close", self.capture_path, error)
+            if failure is not None:
+                self._fail(failure)
 
     def _existing_capture_size(self) -> int:
         """Return the active capture's size once when its writer starts."""
@@ -426,15 +688,26 @@ class SyslogReceiver:
         archive = self.capture_path.with_name(
             f"{self.capture_path.name}.{datetime.now().strftime('%Y%m%d%H%M%S')}"
         )
-        self.capture_path.replace(archive)
-        archives = sorted(
-            path
-            for path in self.capture_path.parent.glob(f"{self.capture_path.name}.*")
-            if path.name[len(self.capture_path.name) + 1 :].isdigit()
-            and len(path.name) == len(self.capture_path.name) + 15
-        )
+        try:
+            _replace_capture(self.capture_path, archive)
+        except OSError as error:
+            raise _capture_failure(
+                "archive rename", self.capture_path, error, destination=archive,
+            ) from error
+        try:
+            archives = sorted(
+                path
+                for path in self.capture_path.parent.glob(f"{self.capture_path.name}.*")
+                if path.name[len(self.capture_path.name) + 1 :].isdigit()
+                and len(path.name) == len(self.capture_path.name) + 15
+            )
+        except OSError as error:
+            raise _capture_failure("retention scan", self.capture_path.parent, error) from error
         for path in archives[: -self.rotate]:
-            path.unlink()
+            try:
+                _unlink_archive(path)
+            except OSError as error:
+                raise _capture_failure("retention pruning", path, error) from error
 
     def _fail(self, error: SyslogReceiverError) -> None:
         """Stop input and complete this receiver with a terminal error."""
@@ -445,17 +718,41 @@ class SyslogReceiver:
         if self._transport is not None:
             self._transport.close()
             self._transport = None
-        asyncio.create_task(self._finish_after_failure())
+        self._begin_finish()
 
-    async def _finish_after_failure(self) -> None:
-        """Drain accepted data when possible, then publish a terminal failure."""
-        if self._writer_task is not None and not self._writer_task.done():
-            try:
-                await self._queue.put(_STOP)
-                await self._writer_task
-            except BaseException:
-                pass
-        self._closed.set()
+    def _begin_finish(self) -> asyncio.Task[None]:
+        """Normal Stop and terminal failure share one owned shutdown task."""
+        if self._finish_task is None:
+            self._finish_task = asyncio.create_task(self._finish_capture())
+        return self._finish_task
+
+    async def _finish_capture(self) -> None:
+        """Drain when writable, but never wait to enqueue into a dead writer."""
+        stopper: asyncio.Task[None] | None = None
+        try:
+            writer = self._writer_task
+            if writer is not None:
+                if not writer.done():
+                    stopper = asyncio.create_task(self._queue.put(_STOP))
+                    await asyncio.wait((writer, stopper), return_when=asyncio.FIRST_COMPLETED)
+                    if not stopper.done():
+                        stopper.cancel()
+                    await asyncio.gather(stopper, return_exceptions=True)
+                await writer
+        finally:
+            if stopper is not None:
+                if not stopper.done():
+                    stopper.cancel()
+                await asyncio.gather(stopper, return_exceptions=True)
+            # A fatal persistence error can leave accepted but unwritable
+            # records. Release them without counting them as persisted.
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                self._queue.task_done()
+            self._closed.set()
 
 
 def _create_standalone_receiver() -> SyslogReceiver:

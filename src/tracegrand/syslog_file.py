@@ -8,11 +8,12 @@ rounded or inferred from collector time.
 """
 
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 import asyncio
 from datetime import UTC, datetime, timedelta
 import os
 import re
+from typing import Any
 
 import aiofiles
 
@@ -25,6 +26,11 @@ from .event_modules import (
     EventModuleFactory,
 )
 from .events import TraceEvent
+from .syslog_receiver import (
+    _WINDOWS,
+    _settle_capture_task as _settle_follow_task,
+    _windows_read_opener,
+)
 
 
 _DEVICE_EPOCH = re.compile(
@@ -407,6 +413,36 @@ async def _iter_finite_lines(
             yield pending.decode("utf-8", errors="replace")
 
 
+@asynccontextmanager
+async def _windows_follow_capture(
+    path: str | os.PathLike[str],
+) -> AsyncGenerator[Any, None]:
+    """Own a delete-sharing stream, including an open that outlives cancellation."""
+    context = aiofiles.open(path, "rb", opener=_windows_read_opener)
+    opening = asyncio.create_task(context.__aenter__())
+    try:
+        stream = await _settle_follow_task(opening)
+    except asyncio.CancelledError:
+        if not opening.cancelled() and opening.exception() is None:
+            try:
+                await _settle_follow_task(asyncio.create_task(context.__aexit__(None, None, None)))
+            except (OSError, asyncio.CancelledError):
+                pass
+        raise
+    try:
+        yield stream
+    except BaseException as error:
+        try:
+            await _settle_follow_task(
+                asyncio.create_task(context.__aexit__(type(error), error, error.__traceback__))
+            )
+        except (OSError, asyncio.CancelledError):
+            pass
+        raise
+    else:
+        await _settle_follow_task(asyncio.create_task(context.__aexit__(None, None, None)))
+
+
 async def _iter_follow_lines(
     path: str | os.PathLike[str],
     *,
@@ -424,7 +460,20 @@ async def _iter_follow_lines(
     initial_open = True
     while True:
         replacement_detected = False
-        async with aiofiles.open(path, "rb") as stream:
+        async with AsyncExitStack() as stack:
+            while True:
+                try:
+                    context = (
+                        _windows_follow_capture(path) if _WINDOWS else aiofiles.open(path, "rb")
+                    )
+                    stream = await stack.enter_async_context(context)
+                except FileNotFoundError:
+                    if initial_open:
+                        raise
+                    # Another rotation can race the replacement open after stat.
+                    await asyncio.sleep(_FOLLOW_INTERVAL)
+                else:
+                    break
             stream_identity = _stream_identity(stream)
             discard_startup_fragment = False
             if initial_open:

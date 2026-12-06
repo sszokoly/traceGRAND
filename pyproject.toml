@@ -9,18 +9,20 @@ authors = [
 requires-python = ">=3.14"
 dependencies = [
     "aiofiles>=25.1.0",
-    "click>=8.5.1",
     "httpx2>=2.16.2",
     "textual>=8.2.8",
 ]
 
-[project.scripts]
-tracegrand = "tracegrand:main"
-tracegrand-tui = "tracegrand.tui:main"
-
 [build-system]
-requires = ["uv_build>=0.13.8,<0.14.0"]
-build-backend = "uv_build"
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["src/traceGRAND.py", "src/tracegrand"]
+sources = ["src"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["src/traceGRAND.py", "src/tracegrand", "pyproject.toml", "README.md"]
 
 [dependency-groups]
 dev = [

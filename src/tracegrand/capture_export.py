@@ -21,6 +21,7 @@ import re
 import shutil
 import stat
 import struct
+import tarfile
 from tempfile import mkdtemp
 from threading import Event
 from typing import BinaryIO
@@ -47,18 +48,24 @@ class ExportCancelled(ExportError):
 class ExportLimits:
     """Dashboard limits, independent of raw API downloads.
 
-    Defaults: 256 entries, 1 MiB of ZIP directory data, 512 MiB of actual
+    Defaults: 256 entries, 1 MiB of archive metadata, 512 MiB of actual
     expanded output (including discarded auxiliaries), and 64 KiB chunks.
-    Raw PCAP preparation obeys the same output-size bound.
+    TGZ counts physical headers and the entire expanded TAR stream, with a
+    separate 513 MiB compressed-input bound. Raw PCAP bounds copied bytes;
+    ZIP retains its central-directory and expanded-member accounting.
     """
 
     entries: int = 256
     directory_bytes: int = 1024 * 1024
     output_bytes: int = 512 * 1024 * 1024
     chunk_bytes: int = 64 * 1024
+    tgz_input_bytes: int = 513 * 1024 * 1024
 
     def __post_init__(self) -> None:
-        if min(self.entries, self.directory_bytes, self.output_bytes, self.chunk_bytes) < 1:
+        if min(
+            self.entries, self.directory_bytes, self.output_bytes,
+            self.chunk_bytes, self.tgz_input_bytes,
+        ) < 1:
             raise ValueError("Export limits must be positive")
 
 
@@ -84,6 +91,244 @@ class _Budget:
         self.used += size
         if self.used > self.maximum:
             raise ExportError("validation", "exceeded an export resource limit")
+
+
+class _GzipReader:
+    """One complete gzip member, with bounded reads/output and no owning close.
+
+    Every emitted byte is charged here, including TAR framing and discarded
+    contents. Callers must read to EOF: a plausible prefix is not validation.
+    """
+
+    def __init__(
+        self, source: BinaryIO, limits: ExportLimits,
+        check_cancelled: Callable[[], None],
+    ) -> None:
+        self.source = source
+        self.limits = limits
+        self.check_cancelled = check_cancelled
+        self.input = _Budget(limits.tgz_input_bytes)
+        self.output = _Budget(limits.output_bytes)
+        self.decoder = zlib.decompressobj(31)
+        self.pending = b""
+        self.input_eof = False
+        self.finished = False
+
+    def _finish(self) -> None:
+        self.check_cancelled()
+        if self.decoder.unused_data:
+            raise _invalid()
+        if not self.input_eof:
+            extra = self.source.read(1)
+            self.input.consume(len(extra))
+            if extra:
+                raise _invalid()
+            self.input_eof = True
+        self.finished = True
+
+    def read(self, size: int) -> bytes:
+        """Return at most one chunk; never accept an unbounded read request."""
+        if size < 0:
+            raise ValueError("A bounded gzip read is required")
+        if not size:
+            return b""
+        while not self.finished:
+            self.check_cancelled()
+            if not self.pending and not self.input_eof:
+                size_in = min(self.limits.chunk_bytes, self.input.maximum - self.input.used + 1)
+                self.pending = self.source.read(size_in)
+                self.input.consume(len(self.pending))
+                self.input_eof = not self.pending
+            try:
+                output = self.decoder.decompress(self.pending, min(size, self.limits.chunk_bytes))
+            except zlib.error:
+                raise _invalid() from None
+            self.pending = self.decoder.unconsumed_tail
+            self.output.consume(len(output))
+            if self.decoder.eof:
+                self._finish()
+            elif not output and self.input_eof and not self.pending:
+                raise _invalid()
+            if output:
+                return output
+        return b""
+
+    def exact(self, size: int) -> bytes:
+        """Assemble a fixed header or already-budgeted extension, not a file."""
+        output = bytearray()
+        while len(output) < size:
+            block = self.read(size - len(output))
+            if not block:
+                raise _invalid()
+            output.extend(block)
+        return bytes(output)
+
+
+def _tar_path(name: str) -> str:
+    """Validate portable raw/effective names; never use them as output paths."""
+    name = name.replace("\\", "/")
+    parts = name.rstrip("/").split("/")
+    if (
+        not name or "\0" in name or name.startswith("/")
+        or PureWindowsPath(name).drive or ":" in name
+        or any(part in ("", "..") for part in parts)
+        or any(ntpath.isreserved(part) for part in parts if part != ".")
+        or any(ord(character) < 32 or ord(character) == 127 for character in name)
+    ):
+        raise _invalid()
+    return "/".join(part for part in parts if part != ".")
+
+
+class _TarReader:
+    """Walk bounded TAR framing, without library extraction or member caching."""
+
+    def __init__(
+        self, source: BinaryIO, limits: ExportLimits,
+        check_cancelled: Callable[[], None],
+    ) -> None:
+        self.reader = _GzipReader(source, limits, check_cancelled)
+        self.check_cancelled = check_cancelled
+        self.entries = _Budget(limits.entries)
+        self.metadata = _Budget(limits.directory_bytes)
+        self.seen: set[str] = set()
+        self.global_pax: dict[str, str] = {}
+        self.local_pax: dict[str, str] = {}
+        self.local_pending = False
+
+    def _end(self) -> None:
+        if self.local_pending:
+            raise _invalid()
+        if any(self.reader.exact(512)):
+            raise _invalid()
+        padding = 0
+        while block := self.reader.read(self.reader.limits.chunk_bytes):
+            self.check_cancelled()
+            if any(block):
+                raise _invalid()
+            padding += len(block)
+        if padding % 512:
+            raise _invalid()
+
+    def _pax(self, data: bytes) -> dict[str, str]:
+        """Decode only already-budgeted records, with a narrow supported key set."""
+        allowed = {
+            "path", "size", "mtime", "atime", "ctime", "uid", "gid",
+            "uname", "gname", "comment", "charset", "hdrcharset",
+        }
+        fields: dict[str, str] = {}
+        position = 0
+        while position < len(data):
+            self.check_cancelled()
+            separator = data.find(b" ", position)
+            digits = data[position:separator]
+            if separator < 0 or not digits.isdigit() or len(digits) > 10:
+                raise _invalid()
+            length = int(digits)
+            end = position + length
+            if length < 5 or end > len(data) or end <= separator + 2 or data[end - 1:end] != b"\n":
+                raise _invalid()
+            key, equals, value = data[separator + 1:end - 1].partition(b"=")
+            if not key or not equals:
+                raise _invalid()
+            name, text = key.decode("utf-8"), value.decode("utf-8")
+            if name not in allowed or "\0" in text:
+                raise _invalid()
+            if name == "path" and text:
+                _tar_path(text)
+            if name == "size" and text:
+                if not re.fullmatch(r"[0-9]+", text):
+                    raise _invalid()
+                if len(text) > 20 or int(text) > self.reader.limits.output_bytes:
+                    raise ExportError("validation", "exceeded an export resource limit")
+            if name in ("charset", "hdrcharset") and text not in ("", "ISO-IR 10646 2000 UTF-8"):
+                raise _invalid()
+            fields[name] = text
+            position = end
+        return fields
+
+    def _extension(self, info: tarfile.TarInfo) -> None:
+        # Charge the advertised, padded body before any variable-sized read or
+        # parser allocation. All physical headers were charged in next().
+        self.metadata.consume(info.size + (-info.size % 512))
+        data = self.reader.exact(info.size)
+        self.reader.exact(-info.size % 512)
+        if info.type == tarfile.GNUTYPE_LONGNAME:
+            if not data.endswith(b"\0"):
+                raise _invalid()
+            name = data[:-1].decode("utf-8")
+            _tar_path(name)
+            self.local_pax.setdefault("path", name)
+            self.local_pending = True
+        else:
+            fields = self._pax(data)
+            if info.type == tarfile.XGLTYPE:
+                for key, value in fields.items():
+                    if value:
+                        self.global_pax[key] = value
+                    else:
+                        self.global_pax.pop(key, None)
+            else:
+                # Like recursive stdlib processing, an outer (earlier) local
+                # extension overrides a later one, and both override globals.
+                for key, value in fields.items():
+                    self.local_pax.setdefault(key, value)
+                self.local_pending = True
+
+    def next(self) -> tarfile.TarInfo | None:
+        while True:
+            self.check_cancelled()
+            header = self.reader.exact(512)
+            if not any(header):
+                self._end()
+                return None
+            self.entries.consume(1)
+            self.metadata.consume(512)
+            if header[257:265] not in (bytes(8), b"ustar\x0000", b"ustar  \0"):
+                raise _invalid()
+            try:
+                info = tarfile.TarInfo.frombuf(header, "utf-8", "strict")
+            except tarfile.HeaderError:
+                raise _invalid() from None
+            _tar_path(info.name)
+            if info.size < 0:
+                raise _invalid()
+            if info.type in (tarfile.GNUTYPE_LONGNAME, tarfile.XHDTYPE, tarfile.XGLTYPE):
+                self._extension(info)
+                continue
+            if info.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+                raise _invalid()
+            fields = self.global_pax.copy()
+            for key, value in self.local_pax.items():
+                if value:
+                    fields[key] = value
+                else:
+                    fields.pop(key, None)
+            info.name = fields.get("path", info.name)
+            info.size = int(fields.get("size", str(info.size)))
+            if info.size > self.reader.limits.output_bytes:
+                raise ExportError("validation", "exceeded an export resource limit")
+            name = _tar_path(info.name)
+            if (
+                (info.isdir() and info.size != 0)
+                or (not info.isdir() and not name) or name in self.seen
+            ):
+                raise _invalid()
+            self.seen.add(name)
+            self.local_pax = {}
+            self.local_pending = False
+            return info
+
+    def body(self, size: int) -> Iterator[bytes]:
+        remaining = size
+        while remaining:
+            self.check_cancelled()
+            block = self.reader.read(min(remaining, self.reader.limits.chunk_bytes))
+            if not block:
+                raise _invalid()
+            remaining -= len(block)
+            yield block
+        # Member padding is framing, not capture or metadata contents.
+        self.reader.exact(-size % 512)
 
 
 @dataclass(frozen=True, slots=True)
@@ -515,6 +760,34 @@ class CaptureExport:
             if candidates != 1:
                 raise _invalid()
 
+    def _unwrap_tgz(self, source: BinaryIO, budget: _Budget) -> None:
+        archive = _TarReader(source, self.limits, self.check_cancelled)
+        candidates = 0
+        while (info := archive.next()) is not None:
+            chunks = archive.body(info.size)
+            prefix = []
+            size = 0
+            while size < 4:
+                block = next(chunks, b"")
+                if not block:
+                    break
+                prefix.append(block)
+                size += len(block)
+            first = b"".join(prefix)
+            capture = not info.isdir() and (
+                Path(info.name).suffix.lower() in (".pcap", ".cap", ".pcapng")
+                or first[:4] in _CAPTURE_MAGICS
+            )
+            if capture:
+                candidates += 1
+                if candidates != 1:
+                    raise _invalid()
+            # This is a separate defensive member-copy bound. Whole-stream TAR
+            # accounting (including framing) belongs only to the gzip reader.
+            self._copy(chain((first,), chunks), budget, capture=capture)
+        if candidates != 1:
+            raise _invalid()
+
     def validate(self) -> None:
         """Write exactly one bounded, complete classic PCAP into owned staging."""
         self.check_cancelled()
@@ -534,6 +807,8 @@ class CaptureExport:
                     self._copy(chunks, budget, capture=True)
                 elif magic in (b"PK\x03\x04", b"PK\x05\x06"):
                     self._unwrap(source, budget)
+                elif magic[:2] == b"\x1f\x8b":
+                    self._unwrap_tgz(source, budget)
                 else:
                     raise _invalid()
             with self.prepared.open("rb") as source:

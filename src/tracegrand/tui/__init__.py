@@ -1,4 +1,4 @@
-"""Launch the Textual SIP/analog ladder without changing the text CLI."""
+"""Argument parsing and application wiring for the traceGRAND dashboard."""
 
 import argparse
 from pathlib import Path
@@ -16,7 +16,9 @@ def _update_seconds(value: str) -> float:
 
 def main() -> None:
     """Preload optional input, then allow UDP capture to a separate live log."""
-    parser = argparse.ArgumentParser(description="Textual SIP / analog event ladder.")
+    parser = argparse.ArgumentParser(
+        prog="traceGRAND", description="Textual SIP / analog event ladder.",
+    )
     parser.add_argument("input_path", nargs="?", type=Path, help="Read-only syslog file to preload on launch.")
     parser.add_argument("--output", type=Path, default=Path("syslog.log"), help="Live syslog output (default: syslog.log); must not alias the input.")
     parser.add_argument("--model", help="Hardware layout override (skip discovery), e.g. HT818V2.")

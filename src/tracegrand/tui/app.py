@@ -11,6 +11,7 @@ import re
 from typing import Protocol, Self
 
 from rich.console import RenderableType
+from rich.text import Text
 from textual import events, on
 from textual._compositor import ChopsUpdate
 from textual.app import App, ComposeResult
@@ -671,7 +672,7 @@ class TraceApp(App[None]):
         if self.event_buffer.full:
             capacity = f" · buffer FULL ({'logging' if self.tracing else 'stopped'})"
         pending = " · eval pending" if self.projection.error else ""
-        status.tooltip = (
+        status.tooltip = Text(
             f"{self.notice} Display evaluation pending; edit Filter to recover. {self.projection.error}"
             if self.projection.error else self.notice
         )
@@ -818,24 +819,38 @@ class TraceApp(App[None]):
         except PermissionError:
             self.notice = "Permission denied: check capture-file access and UDP 514 privileges."
             self.notify(self.notice, severity="error")
-        except (OSError, SyslogReceiverError) as error:
+        except SyslogReceiverError as error:
+            self.notice = f"Trace stopped: {error}."
+            self.notify(self.notice, severity="error", markup=False)
+        except OSError as error:
             self.notice = f"Trace stopped: {error}. Check UDP 514 and the capture path."
-            self.notify(self.notice, severity="error")
+            self.notify(self.notice, severity="error", markup=False)
         finally:
-            await self.registration.stop()
-            if setup is not None:
-                if not setup.done():
-                    setup.cancel()
-                await asyncio.gather(setup, return_exceptions=True)
+            async def finish_session() -> None:
+                try:
+                    await self.registration.stop()
+                finally:
+                    if setup is not None:
+                        if not setup.done():
+                            setup.cancel()
+                        await asyncio.gather(setup, return_exceptions=True)
+                    try:
+                        if receiver is not None:
+                            await receiver.stop()
+                    finally:
+                        tasks = [task for task in (reader, monitor, ready_waiter) if task is not None]
+                        for task in tasks:
+                            task.cancel()
+                        awaitables: list[Awaitable[object]] = list(tasks)
+                        await asyncio.gather(*awaitables, return_exceptions=True)
+
+            # Stop may arrive after a terminal error has already entered this
+            # finally block. Do not let it abandon the reader or producer.
             try:
-                if receiver is not None:
-                    await receiver.stop()
+                await syslog_receiver._settle_capture_task(
+                    asyncio.create_task(finish_session(), name="trace-cleanup"),
+                )
             finally:
-                tasks = [task for task in (reader, monitor, ready_waiter) if task is not None]
-                for task in tasks:
-                    task.cancel()
-                awaitables: list[Awaitable[object]] = list(tasks)
-                await asyncio.gather(*awaitables, return_exceptions=True)
                 self.tracing = False
                 if not self._shutting_down:
                     self.flush_events()

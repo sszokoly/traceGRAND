@@ -1,7 +1,7 @@
 [project]
 name = "tracegrand"
 dynamic = ["version"]
-description = "Add your description here"
+description = "Grandstream syslog parser and viewer"
 readme = "README.md"
 authors = [
     { name = "Sabi Szokoly", email = "sszokoly@protonmail.com" }

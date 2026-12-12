@@ -36,12 +36,12 @@ from ..ata import (
 )
 from ..events import FXSEvent, SIPEvent, TraceEvent
 from ..event_catalog import EVENT_CATALOG, EventCatalog
-from ..event_modules import EventModuleFactory
+from ..event_modules import CaptureHeader, EventModuleFactory, HeaderObserver
 from .. import syslog_receiver
 from ..syslog_receiver import SyslogReceiver, SyslogReceiverError
 from ..syslog_file import iter_syslog_events
 from .ladder import EntityTitles, LadderEvent, LadderModel, LadderView, clock, port_labels
-from .details import SIPMessageDetails
+from .details import FXSMessageDetails, SIPMessageDetails
 from .quit import QuitConfirm
 from .start import StartConfiguration
 from .buffer import RetainedEntry
@@ -49,6 +49,7 @@ from .filter_worker import ProjectionCoordinator
 from .filter import FilterConfiguration
 from .filtering import FilterError, parse_filter
 from .capture import CaptureAction, CaptureClient, CaptureController, CaptureSnapshot, Severity
+from .recording import RecordingAction, RecordingSnapshot
 from .capture_notice import CaptureNotice, clip_notice_update
 from .acquisition import (
     TraceSetupError, discover_syslog_destination, local_io, validate_live_output,
@@ -57,6 +58,7 @@ from .viewport import HorizontalViewport, PaneGeometry
 from .registration import (
     RegistrationController, RegistrationSnapshot, RegistrationStatusRow, positive_seconds,
 )
+from .hardware import HardwareLayout
 
 
 UPDATE_SECS = 10
@@ -102,20 +104,27 @@ _TIME_PREFIX = re.compile(
 
 async def follow_capture(
     path: Path, ready: asyncio.Event, *, modules: tuple[EventModuleFactory, ...],
+    on_header: HeaderObserver | None = None,
 ) -> AsyncGenerator[TraceEvent, None]:
-    """Signal the initial file boundary before allowing UDP persistence to start."""
-    async with aclosing(iter_syslog_events(
-        path, follow=True, ready=ready, modules=modules,
-    )) as stream:
+    """Follow new records; optional metadata shares the same EOF/rotation boundary."""
+    iterator = (
+        iter_syslog_events(path, follow=True, ready=ready, modules=modules)
+        if on_header is None else
+        iter_syslog_events(path, follow=True, ready=ready, modules=modules, on_header=on_header)
+    )
+    async with aclosing(iterator) as stream:
         async for event in stream:
             yield event
 
 
 def read_capture(
     path: Path, *, modules: tuple[EventModuleFactory, ...],
+    on_header: HeaderObserver | None = None,
 ) -> AsyncGenerator[TraceEvent, None]:
-    """Read one finite input pass without changing the live follower's EOF policy."""
-    return iter_syslog_events(path, follow=False, modules=modules)
+    """One finite input pass, optionally observing headers without synthetic events."""
+    if on_header is None:
+        return iter_syslog_events(path, follow=False, modules=modules)
+    return iter_syslog_events(path, follow=False, modules=modules, on_header=on_header)
 
 
 def create_receiver(path: Path) -> SyslogReceiver:
@@ -185,7 +194,7 @@ class EntityControlsClip(Horizontal):
 
 
 class DiagnosticControls(Horizontal):
-    """Device-backed capture and recording previews aligned with the ladder."""
+    """Device-backed capture and single-button FXS recording controls."""
 
     DEFAULT_CSS = """
     DiagnosticControls { height: 2; }
@@ -206,6 +215,12 @@ class DiagnosticControls(Horizontal):
             super().__init__()
             self.action: CaptureAction = action
 
+    class RecordingRequested(Message):
+        def __init__(self, action: RecordingAction, port: int) -> None:
+            super().__init__()
+            self.action = action
+            self.port = port
+
     def __init__(
         self, model: LadderModel, viewport: HorizontalViewport, capture: CaptureController,
     ) -> None:
@@ -213,8 +228,8 @@ class DiagnosticControls(Horizontal):
         self.model = model
         self.viewport = viewport
         self.capture = capture
-        self.preview_states: dict[str, bool] = {}
         self._button_entities: dict[str, str] = {}
+        self._record_ports: dict[str, int] = {}
 
     def compose(self) -> ComposeResult:
         spacer = Static("", id="control-spacer")
@@ -222,6 +237,7 @@ class DiagnosticControls(Horizontal):
         yield spacer
         tiles = []
         self._button_entities.clear()
+        self._record_ports.clear()
         slots = self.model.slots
         previous_end = 0
         for index, entity in enumerate(self.model.entities):
@@ -250,13 +266,18 @@ class DiagnosticControls(Horizontal):
                 ]
             elif entity.kind == "analog":
                 button_id = f"record-{entity.key}"
+                port = int(entity.key.removeprefix("PORT"))
+                self._record_ports[button_id] = port
+                snapshot = self.capture.recording.snapshot
                 children = [
                     Static("Recording"),
                     Button(
-                        "Stop" if self.preview_states.get(button_id) else "Start",
-                        variant="primary",
+                        snapshot.label(port),
+                        variant="error" if snapshot.label(port) == "Stop" else "primary",
                         id=button_id,
                         compact=True,
+                        disabled=not snapshot.button_enabled(port),
+                        tooltip=snapshot.explanation(port),
                     ),
                 ]
             start, end = slots[entity.key]
@@ -293,6 +314,22 @@ class DiagnosticControls(Horizontal):
             button.tooltip = snapshot.explanation
         return lost_focus
 
+    def apply_recording(self) -> bool:
+        """Apply only recording button changes; recomposition owns no lifecycle."""
+        snapshot = self.capture.recording.snapshot
+        lost_focus = False
+        for button in self.query(Button):
+            port = self._record_ports.get(button.id or "")
+            if port is None:
+                continue
+            disabled = not snapshot.button_enabled(port)
+            lost_focus |= disabled and button.has_focus
+            button.label = snapshot.label(port)
+            button.variant = "error" if snapshot.label(port) == "Stop" else "primary"
+            button.disabled = disabled
+            button.tooltip = snapshot.explanation(port)
+        return lost_focus
+
     def apply_viewport(self) -> None:
         if self.query("#control-world"):
             self.query_one("#control-spacer").styles.width = self.viewport.header_start
@@ -319,9 +356,11 @@ class DiagnosticControls(Horizontal):
             self.post_message(self.RevealEntity(key))
 
     @on(Button.Pressed)
-    def preview(self, event: Button.Pressed) -> None:
+    def request_diagnostic(self, event: Button.Pressed) -> None:
         event.stop()
         button_id = event.button.id or ""
+        if event.button.disabled:
+            return
         if button_id in {"pcap-toggle", "pcap-download"}:
             if not event.button.disabled:
                 action = (
@@ -330,10 +369,9 @@ class DiagnosticControls(Horizontal):
                 )
                 self.post_message(self.CaptureRequested(action))
             return
-        running = not self.preview_states.get(button_id, False)
-        self.preview_states[button_id] = running
-        event.button.label = "Stop" if running else "Start"
-        self.notify("Placeholder only — no capture, recording, or download request was sent.")
+        port = self._record_ports.get(button_id)
+        if port is not None:
+            self.post_message(self.RecordingRequested(self.capture.recording.snapshot.action(port), port))
 
 
 class DashboardPanel(Vertical):
@@ -379,7 +417,7 @@ class TraceApp(App[None]):
     $trace-running-text: black;
 
     Screen { background: $background; color: $foreground; }
-    DashboardScreen { layers: base capture-notice sip-details trace-start trace-filter trace-quit; }
+    DashboardScreen { layers: base capture-notice sip-details fxs-details trace-start trace-filter trace-quit; }
     #dashboard { height: 1fr; border: round $primary; }
     #control-rule, #registration-rule, #title-rule, #body-rule { height: 1; color: $primary; }
     #menu { height: 1; background: $foreground; color: $background; }
@@ -420,8 +458,8 @@ class TraceApp(App[None]):
         discover: bool = True,
         ata_url: str | None = None,
         update_secs: float | None = None,
-        source: EventSource = follow_capture,
-        preload_source: PreloadSource = read_capture,
+        source: EventSource | None = None,
+        preload_source: PreloadSource | None = None,
         receiver_factory: ReceiverFactory = create_receiver,
         status_loader: StatusLoader | None = None,
         capture_client_factory: Callable[[], CaptureClient] | None = None,
@@ -436,10 +474,15 @@ class TraceApp(App[None]):
         self.port_status_timeout_secs = status_timeout
         self.path = path
         self.input_path = input_path
-        self.preload_source = preload_source
+        self.preload_source = preload_source if preload_source is not None else self._read_input_hardware
         self.preloading = input_path is not None
         self.preloaded_events = 0
-        self.source = source
+        self.source = source if source is not None else self._follow_hardware
+        self._preload_generation = 0
+        self._preload_active = False
+        self._trace_generation = 0
+        self.hardware = HardwareLayout(input_supplied=input_path is not None, override=model)
+        self._hardware_error = ""
         self.receiver_factory = receiver_factory
         self.ata_url = ata_url or os.getenv("ATA_URL", DEFAULT_BASE_URL)
         self.ata_enabled = discover
@@ -451,7 +494,7 @@ class TraceApp(App[None]):
         self.ladder_model = LadderModel(
             primary=primary,
             failover=failover,
-            ports=port_labels(PortStatusSnapshot(model, {})) if model else {},
+            ports=self.hardware.ports,
             max_events=max_events,
         )
         self.event_buffer = self.ladder_model.buffer
@@ -469,21 +512,24 @@ class TraceApp(App[None]):
         self._discovery_worker: Worker[None] | None = None
         self._pending: list[RetainedEntry] = []
         self._shutting_down = False
+        self._application_shutdown_task: asyncio.Task[None] | None = None
         self.capture = CaptureController(
             capture_client_factory or self._create_capture_client,
             enabled=discover, changed=self._capture_changed, notify=self._capture_notify,
+            recording_changed=self._recording_changed,
         )
+        self._sync_recording_ports()
         self.registration = RegistrationController(
-            self.capture.read_port_status, lambda: self.ladder_model.ports,
+            self._read_registration_status,
+            lambda: self.hardware.registration_ports(self.ladder_model.ports),
             interval=interval, timeout=status_timeout, changed=self._registration_changed,
         )
         self.notice = "Press s to choose event types and confirm Start. End=Follow."
         if self.preloading:
             self.notice = f"Loading syslog input: {self.input_path}."
-        self.hardware_notice = model or "Hardware unknown"
-        if model is not None and not self.ladder_model.ports:
-            self.hardware_notice += " · analog types unknown"
+        self.hardware_notice = self.hardware.notice
         self.sip_details = SIPMessageDetails()
+        self.fxs_details = FXSMessageDetails()
         self.start_configuration = StartConfiguration(event_catalog)
         self.filter_configuration = FilterConfiguration()
         self.quit_confirmation = QuitConfirm()
@@ -516,6 +562,7 @@ class TraceApp(App[None]):
         yield Static("Resize terminal to at least 80 × 24.\nq = Quit", id="size-warning")
         yield self.capture_notice
         yield self.sip_details
+        yield self.fxs_details
         yield self.start_configuration
         yield self.filter_configuration
         yield self.quit_confirmation
@@ -546,11 +593,11 @@ class TraceApp(App[None]):
     @property
     def active_overlay(
         self,
-    ) -> QuitConfirm | FilterConfiguration | StartConfiguration | SIPMessageDetails | None:
+    ) -> QuitConfirm | FilterConfiguration | StartConfiguration | SIPMessageDetails | FXSMessageDetails | None:
         return next(
             (overlay for overlay in (
                 self.quit_confirmation, self.filter_configuration,
-                self.start_configuration, self.sip_details,
+                self.start_configuration, self.sip_details, self.fxs_details,
             ) if overlay.is_open),
             None,
         )
@@ -620,6 +667,11 @@ class TraceApp(App[None]):
         if self.is_running and not self._shutting_down and not self._disable_notifications:
             self.capture_notice.show(text, severity)
 
+    def _recording_changed(self, snapshot: RecordingSnapshot) -> None:
+        if self.is_running and not self._shutting_down and self.query(DiagnosticControls):
+            if self.query_one(DiagnosticControls).apply_recording() and self.query(LadderView):
+                self.ladder.focus(scroll_visible=False)
+
     def _registration_changed(self, snapshot: RegistrationSnapshot) -> None:
         if self.is_running and not self._shutting_down and self.query(RegistrationStatusRow):
             self.query_one(RegistrationStatusRow).apply_snapshot()
@@ -629,6 +681,12 @@ class TraceApp(App[None]):
         message.stop()
         if self.dashboard_active and not self._shutting_down:
             self.capture.request(message.action)
+
+    @on(DiagnosticControls.RecordingRequested)
+    def recording_requested(self, message: DiagnosticControls.RecordingRequested) -> None:
+        message.stop()
+        if self.dashboard_active and not self._shutting_down:
+            self.capture.request_recording(message.action, message.port)
 
     def on_resize(self, event: Resize) -> None:
         self.set_class(event.size.width < 80 or event.size.height < 24, "too-small")
@@ -691,6 +749,78 @@ class TraceApp(App[None]):
         ) as client:
             return await client.port_status()
 
+    def _sync_hardware(self) -> None:
+        """Publish material topology changes through the existing viewport path."""
+        changed = self.ladder_model.apply_hardware(self.hardware.ports)
+        self._sync_recording_ports()
+        notice = self.hardware.notice
+        if self._hardware_error:
+            notice += " | " + self._hardware_error
+        notice_changed = notice != self.hardware_notice
+        self.hardware_notice = notice
+        if changed:
+            self.flush_events()
+        if notice_changed:
+            self._update_status()
+
+    def _sync_recording_ports(self) -> None:
+        ports = self.hardware.recording_ports(self.ladder_model.ports)
+        self.capture.recording.set_ports(tuple(int(key.removeprefix("PORT")) for key in ports))
+
+    def _input_header(self, generation: int, header: CaptureHeader) -> None:
+        if (
+            self._preload_active and generation == self._preload_generation
+            and not self._shutting_down and self.hardware.observe_capture(header.device)
+        ):
+            self._sync_hardware()
+
+    def _live_header(self, generation: int, header: CaptureHeader) -> None:
+        if (
+            generation == self._trace_generation and not self._shutting_down
+            and self.hardware.observe_live(header.device)
+        ):
+            self._sync_hardware()
+
+    def _read_input_hardware(
+        self, path: Path, *, modules: tuple[EventModuleFactory, ...],
+    ) -> AsyncGenerator[TraceEvent, None]:
+        generation = self._preload_generation
+        return read_capture(
+            path, modules=modules,
+            on_header=lambda header: self._input_header(generation, header),
+        )
+
+    async def _follow_hardware(
+        self, path: Path, ready: asyncio.Event, *, modules: tuple[EventModuleFactory, ...],
+    ) -> AsyncGenerator[TraceEvent, None]:
+        generation = self._trace_generation
+        async with aclosing(follow_capture(
+            path, ready, modules=modules,
+            on_header=lambda header: self._live_header(generation, header),
+        )) as stream:
+            async for event in stream:
+                yield event
+
+    async def _read_registration_status(self, timeout: float) -> PortStatusSnapshot | None:
+        """Reuse existing serialized reads; model evidence is not registration data."""
+        generation = self._trace_generation
+        snapshot = await self.capture.read_port_status(timeout)
+        if (
+            snapshot is not None and generation == self._trace_generation
+            and self.hardware.live_ready and self.registration.active and not self._shutting_down
+        ):
+            self._hardware_error = ""
+            changed = self.hardware.observe_connected(snapshot.model)
+            if changed or self.hardware_notice != self.hardware.notice:
+                self._sync_hardware()
+        return snapshot
+
+    def _end_hardware_trace(self, generation: int | None = None) -> None:
+        if generation is None or generation == self._trace_generation:
+            self._trace_generation += 1
+            self.hardware.stop_live()
+            self._sync_hardware()
+
     async def _discover_hardware(self) -> None:
         try:
             await self._load_hardware()
@@ -702,19 +832,17 @@ class TraceApp(App[None]):
         try:
             snapshot = await self.status_loader()
         except ATAError:
-            self.hardware_notice = "ATA discovery unavailable; use --no-discovery offline"
-            self.notify(self.hardware_notice, severity="warning")
+            if self._shutting_down:
+                return
+            self._hardware_error = "ATA discovery unavailable; use --no-discovery offline"
+            self.notify(self._hardware_error, severity="warning")
         else:
+            if self._shutting_down:
+                return
             self.model_name = snapshot.model
-            labels = port_labels(snapshot)
-            self.ladder_model.ports.update(labels)
-            self.hardware_notice = snapshot.model or "Unknown model"
-            if not labels:
-                self.hardware_notice += " · analog types unknown"
-            if self.query(DiagnosticControls):
-                await self.query_one(DiagnosticControls).recompose()
-            self._resize_content()
-        self._update_status()
+            self._hardware_error = ""
+            self.hardware.observe_connected(snapshot.model)
+        self._sync_hardware()
 
     async def _configure_syslog(self) -> None:
         await self._discovery_ready.wait()
@@ -750,6 +878,8 @@ class TraceApp(App[None]):
 
     async def _preload_input(self) -> None:
         assert self.input_path is not None
+        self._preload_generation += 1
+        self._preload_active = True
         try:
             modules = self.event_catalog.resolve(self.event_catalog.keys)
             async with aclosing(self.preload_source(self.input_path, modules=modules)) as stream:
@@ -768,6 +898,8 @@ class TraceApp(App[None]):
             if not self._shutting_down:
                 self.notify(self.notice, severity="error")
         finally:
+            self._preload_active = False
+            self._preload_generation += 1
             self.preloading = False
             if not self._shutting_down:
                 self.flush_events()
@@ -775,6 +907,9 @@ class TraceApp(App[None]):
 
     async def _trace_session(self, modules: tuple[EventModuleFactory, ...]) -> None:
         """Arm the follower before UDP input, and always flush before teardown."""
+        self._trace_generation += 1
+        generation = self._trace_generation
+        self.hardware.begin_live()
         receiver: TraceReceiver | None = None
         reader: asyncio.Task[None] | None = None
         monitor: asyncio.Task[None] | None = None
@@ -807,6 +942,8 @@ class TraceApp(App[None]):
                     await task
                 if reader in done or monitor in done:
                     raise TraceSetupError("Local acquisition ended during ATA syslog setup.")
+            self.hardware.activate_live()
+            self._sync_hardware()
             self.notice = "Receiving UDP 514 and following parsed events."
             self._update_status()
             self.registration.start(trace_ready=True, ata_enabled=self.ata_enabled)
@@ -826,6 +963,7 @@ class TraceApp(App[None]):
             self.notice = f"Trace stopped: {error}. Check UDP 514 and the capture path."
             self.notify(self.notice, severity="error", markup=False)
         finally:
+            self._end_hardware_trace(generation)
             async def finish_session() -> None:
                 try:
                     await self.registration.stop()
@@ -890,6 +1028,7 @@ class TraceApp(App[None]):
                 self._update_status()
 
     async def stop_trace(self) -> None:
+        self._end_hardware_trace()
         self.registration.begin_stop()
         worker, self._trace_worker = self._trace_worker, None
         if worker is not None:
@@ -913,6 +1052,8 @@ class TraceApp(App[None]):
                 pass
 
     async def _stop_preload(self) -> None:
+        self._preload_active = False
+        self._preload_generation += 1
         worker, self._preload_worker = self._preload_worker, None
         if worker is not None:
             if not worker.is_finished and not worker.is_cancelled:
@@ -1079,13 +1220,16 @@ class TraceApp(App[None]):
                 self.notify("Select an event first.")
             elif isinstance(event, SIPEvent):
                 self.sip_details.open(event, self.query_one("#dashboard"), self.ladder)
+            elif isinstance(event, FXSEvent):
+                self.fxs_details.open(event, self.query_one("#dashboard"), self.ladder)
             else:
                 self.push_screen(DetailsPlaceholder())
 
     @on(SIPMessageDetails.Closed)
-    def _details_closed(self, message: SIPMessageDetails.Closed) -> None:
+    @on(FXSMessageDetails.Closed)
+    def _details_closed(self, message: SIPMessageDetails.Closed | FXSMessageDetails.Closed) -> None:
         message.stop()
-        if not self._shutting_down and not self.sip_details.is_open and self.query(LadderView):
+        if not self._shutting_down and self.active_overlay is None and self.query(LadderView):
             self.ladder.focus(scroll_visible=False)
 
     async def action_quit(self) -> None:
@@ -1095,35 +1239,73 @@ class TraceApp(App[None]):
     @on(QuitConfirm.Answered)
     async def _quit_answered(self, message: QuitConfirm.Answered) -> None:
         message.stop()
-        if self._shutting_down:
+        if self._shutting_down or self.quit_confirmation.shutting_down:
             return
         if message.confirmed:
-            await self._quit_confirmed(True)
+            self.quit_confirmation.show_shutdown()
+            # Let the app keep processing paint/resize events during cleanup.
+            self.run_worker(self._quit_confirmed(True), name="confirmed-shutdown")
         elif self.dashboard_active and self.query(LadderView):
             self.ladder.focus(scroll_visible=False)
 
     async def _quit_confirmed(self, confirmed: bool | None) -> None:
         if confirmed:
-            self._shutting_down = True
-            self.capture_notice.close()
-            self.capture.begin_close()
-            await self.stop_trace()
-            await self._stop_preload()
-            await self._stop_discovery()
-            await self.capture.close()
-            await self.projection.close()
-            self._shutting_down = True
+            self.quit_confirmation.show_shutdown()
+            await self._shutdown_application()
             self.exit()
 
     async def on_unmount(self) -> None:
-        self._shutting_down = True
-        self.capture_notice.close()
-        self.capture.begin_close()
-        await self.stop_trace()
-        await self._stop_preload()
-        await self._stop_discovery()
-        await self.capture.close()
-        await self.projection.close()
+        await self._shutdown_application()
+
+    async def _shutdown_application(self) -> None:
+        """Once-owned graceful exit; ordinary trace Stop never enters this path."""
+        if self._application_shutdown_task is None:
+            self._shutting_down = True
+            self.capture_notice.close()
+            self.capture.begin_close()
+            self._application_shutdown_task = asyncio.create_task(
+                self._finish_shutdown(), name="tracegrand-shutdown",
+            )
+        await syslog_receiver._settle_capture_task(self._application_shutdown_task)
+
+    async def _finish_shutdown(self) -> None:
+        # Preserve the first local failure, but still settle every other owner.
+        # Catching cancellation here delays propagation, rather than discarding it.
+        failure: BaseException | None = None
+        if self.quit_confirmation.shutting_down and self.quit_confirmation.is_mounted and self.is_running:
+            try:
+                # Paint even for fast cleanup, without making a closing renderer
+                # an unbounded prerequisite for releasing device/local resources.
+                async with asyncio.timeout(0.25):
+                    await self.quit_confirmation.wait_for_refresh()
+            except TimeoutError:
+                pass
+            except BaseException as error:
+                failure = error
+        for operation in (
+            self.stop_trace, self._stop_preload, self._stop_discovery, self.capture.close,
+        ):
+            try:
+                await operation()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+        try:
+            await self.capture.shutdown_cleanup()
+        except Exception:
+            # Optional remote exit work must never change the app's exit outcome.
+            pass
+        except asyncio.CancelledError as error:
+            if failure is None:
+                failure = error
+        finally:
+            try:
+                await self.projection.close()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+        if failure is not None:
+            raise failure
 
     def action_pan(self, amount: int) -> None:
         if self.dashboard_active:

@@ -1,5 +1,6 @@
 """Grandstream event library and formatting helpers for Python consumers."""
 
+from ._version import __version__
 from .events import FXSEvent, SIPEvent
 
 

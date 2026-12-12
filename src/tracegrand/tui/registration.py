@@ -79,7 +79,12 @@ def registration_snapshot(
 
 
 class RegistrationController:
-    """One cancellable sequence per ready trace; no client or session ownership."""
+    """One cancellable sequence per ready trace; no client or session ownership.
+
+    ``ports`` supplies eligible physical live FXS lanes, not all historical
+    display lanes. Missing fields fail eligible observations; a historical-only
+    lane is absent from this mapping and stays blank, even on read failure.
+    """
 
     def __init__(
         self, read_status: StatusReader, ports: Callable[[], Mapping[str, str]],

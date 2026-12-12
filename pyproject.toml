@@ -1,6 +1,6 @@
 [project]
 name = "tracegrand"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Add your description here"
 readme = "README.md"
 authors = [
@@ -16,6 +16,9 @@ dependencies = [
 [build-system]
 requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/tracegrand/_version.py"
 
 [tool.hatch.build.targets.wheel]
 only-include = ["src/traceGRAND.py", "src/tracegrand"]

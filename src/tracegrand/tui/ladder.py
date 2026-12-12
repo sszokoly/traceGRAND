@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-import re
 from typing import TypeAlias
 
 from rich.cells import cell_len
@@ -21,39 +20,17 @@ from textual.scroll_view import ScrollView
 from textual.strip import Strip
 from textual.widget import Widget
 
-from ..ata import PortStatusSnapshot
 from ..events import FXSEvent, SIPEvent
 from .colors import CallColorRegistry, ColorRole, palette_for
 from .buffer import EntryKey, EventBuffer, RetainedEntry
 from .viewport import HorizontalViewport, PaneGeometry
+from .hardware import port_labels
 
 
 LadderEvent: TypeAlias = FXSEvent | SIPEvent
 TIME_WIDTH = 13
 LANE_WIDTH = 12
 MAX_EVENTS = 10_000
-
-# Port order is the device's zero-based analog port order, not the SIP account.
-_PORT_LAYOUTS: dict[str, tuple[str, ...]] = {
-    "HT801": ("FXS1",),
-    "HT802": ("FXS1", "FXS2"),
-    "HT812": ("FXS1", "FXS2"),
-    "HT814": tuple(f"FXS{number}" for number in range(1, 5)),
-    "HT818": tuple(f"FXS{number}" for number in range(1, 9)),
-    "HT503": ("FXS1", "FXO1"),
-    "HT813": ("FXS1", "FXO1"),
-}
-
-
-def port_labels(snapshot: PortStatusSnapshot) -> dict[str, str]:
-    """Map stable parser port IDs to known hardware labels; never guess a type."""
-    model = re.sub(r"[\s_-]", "", (snapshot.model or "").upper())
-    model = model.removeprefix("GRANDSTREAM").removesuffix("V2")
-    return {
-        f"PORT{index}": label
-        for index, label in enumerate(_PORT_LAYOUTS.get(model, ()), start=1)
-    }
-
 
 def clock(event: LadderEvent) -> str:
     """Format display time without changing the stored timestamp."""
@@ -222,6 +199,19 @@ class LadderModel:
                 self.ports[port] = f"Analog {port[4:]}?"
                 changed = True
         if changed:
+            self.topology_generation += 1
+        return changed
+
+    def apply_hardware(self, ports: Mapping[str, str]) -> bool:
+        """Apply complete typed evidence without deleting any admitted lane.
+
+        The hardware policy supplies conflicts explicitly as unknown labels.
+        Placeholder resolution never changes events, retention, or color roles.
+        Identical updates do not invalidate geometry.
+        """
+        changed = any(self.ports.get(key) != label for key, label in ports.items())
+        if changed:
+            self.ports.update(ports)
             self.topology_generation += 1
         return changed
 
@@ -403,6 +393,9 @@ class LadderView(ScrollView, can_focus=True):
     LadderView {
         height: 1fr; background: $surface;
         overflow-x: hidden; overflow-y: scroll; scrollbar-size-vertical: 1;
+        scrollbar-background: $surface;
+        scrollbar-background-hover: $surface;
+        scrollbar-background-active: $surface;
     }
     """
     BINDINGS = [

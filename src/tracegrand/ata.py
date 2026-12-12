@@ -11,6 +11,7 @@ import base64
 from dataclasses import dataclass
 import ipaddress
 from pathlib import Path
+import re
 import tempfile
 from typing import Any, Mapping
 from types import MappingProxyType
@@ -253,11 +254,15 @@ class ATAClient:
             raise ATAProtocolError("ATA returned invalid FXS recording state")
         state = results[0].get("state")
         exists = results[0].get("exist")
-        if not isinstance(state, str) or not isinstance(exists, (str, bool)):
+        if (
+            not isinstance(state, str) or not isinstance(exists, (str, bool))
+            or str(exists).lower() not in ("true", "false")
+        ):
             raise ATAProtocolError("ATA returned invalid FXS recording state")
         _, separator, port_text = state.partition(",")
+        match = re.fullmatch(r"(?:FXS(?: port )?)?([1-9][0-9]*)", port_text) if separator else None
         try:
-            port = int(port_text) if separator and port_text else None
+            port = int(match[1]) if match else None
         except ValueError:
             port = None
         return FXSRecordingState(
@@ -274,6 +279,11 @@ class ATAClient:
         """Stop FXS recording on ``port``."""
         await self._fxs_recording_command(start=False, port=port)
 
+    async def fxs_recording_delete(self) -> None:
+        """Explicitly discard the ATA recording; raw download never deletes it."""
+        payload = await self._post_form("/cgi-bin/delete_debugrecord", {})
+        self._require_success(payload)
+
     async def fxs_recording_download(self, destination: str | Path) -> Path:
         """Stream the available FXS recording to ``destination`` atomically."""
         state = await self.fxs_recording_status()
@@ -282,6 +292,17 @@ class ATAClient:
         return await self._download(
             "/cgi-bin/download_debugrecord", Path(destination), "FXS recording"
         )
+
+    async def syslog_disable(self) -> None:
+        """Clear the syslog destination and apply NONE, preserving other settings.
+
+        This is explicit: closing a client never resets device configuration.
+        Errors are surfaced to callers without automatically replaying the write.
+        """
+        payload = await self._post_form(
+            "/cgi-bin/api.values.post", {"P207": "", "P208": "0", "apply": "1"}
+        )
+        self._require_success(payload)
 
     async def syslog_enable(
         self,

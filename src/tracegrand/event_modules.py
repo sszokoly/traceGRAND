@@ -29,6 +29,9 @@ class CaptureHeader:
     escaped_newline: bool = False
 
 
+HeaderObserver: TypeAlias = Callable[[CaptureHeader], None]
+
+
 @dataclass(frozen=True, slots=True)
 class CaptureFragment:
     """One complete physical line normalized for event-module routing."""

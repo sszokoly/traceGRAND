@@ -1,22 +1,26 @@
-"""App-owned ATA capture work and serialized trace syslog configuration.
+"""App-owned ATA capture/recording work and serialized syslog configuration.
 
 One lock owns the HTTP session. Busy admission happens before scheduling work;
 extra clicks are rejected, never queued or used to cancel an earlier mutation.
 Only read-only status is retried. Closing cancels and awaits local work, not
-remote capture, and never schedules remote cleanup before a usable PCAP exists.
+remote capture. Application exit explicitly invokes separate silent, bounded
+remote cleanup after local close; ordinary PCAP export still requires a usable PCAP
+before its own Delete.
 """
 
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
-from ..ata import ATAError, ATAProtocolError, CaptureState, PortStatusSnapshot
+from ..ata import ATAError, ATAProtocolError, CaptureState, FXSRecordingState, PortStatusSnapshot
 from ..capture_export import CaptureExport, ExportError, local_now, validate_serial
+from .recording import RecordingAction, RecordingController, RecordingSnapshot
 
 
 CaptureAction = Literal["start", "stop", "download"]
@@ -33,9 +37,15 @@ class CaptureClient(Protocol):
     async def packet_capture_download(self, destination: str | Path) -> Path: ...
     async def system_serial_number(self) -> str: ...
     async def port_status(self) -> PortStatusSnapshot: ...
+    async def fxs_recording_status(self) -> FXSRecordingState: ...
+    async def fxs_recording_start(self, *, port: int = 1) -> None: ...
+    async def fxs_recording_stop(self, *, port: int = 1) -> None: ...
+    async def fxs_recording_delete(self) -> None: ...
+    async def fxs_recording_download(self, destination: str | Path) -> Path: ...
     async def syslog_enable(
         self, destination: str, *, level: str = "DEBUG", include_sip: bool = True,
     ) -> None: ...
+    async def syslog_disable(self) -> None: ...
     async def aclose(self) -> None: ...
 
 
@@ -47,6 +57,7 @@ class CaptureSnapshot:
     state: CaptureState | None = None
     busy: CaptureAction | None = None
     configuring_syslog: bool = False
+    recording_busy: bool = False
     unavailable: str = "Checking ATA capture status."
 
     @property
@@ -62,7 +73,7 @@ class CaptureSnapshot:
         return (
             self.enabled and self.state is not None and self.busy is None
             and self.state.state in ("Idle", "Capturing")
-            and not self.configuring_syslog
+            and not self.configuring_syslog and not self.recording_busy
         )
 
     @property
@@ -80,6 +91,8 @@ class CaptureSnapshot:
             return f"Capture {self.busy} in progress."
         if self.configuring_syslog:
             return "Setting up ATA syslog."
+        if self.recording_busy:
+            return "FXS recording action in progress."
         if self.state is None:
             return self.unavailable
         if self.state.state not in ("Idle", "Capturing"):
@@ -93,6 +106,26 @@ class CaptureSnapshot:
 
 class _Unconfirmed(ATAError):
     """An acknowledged mutation did not reach its expected observable state."""
+
+
+async def _settle[T](task: asyncio.Task[T]) -> T:
+    """Settle an owned task even under repeated cancellation of its waiter."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            cancelled = True
+        except Exception:
+            break
+    if cancelled:
+        # Retrieve any secondary failure without replacing caller cancellation.
+        if not task.cancelled():
+            task.exception()
+        raise asyncio.CancelledError
+    return task.result()
 
 
 async def _disk[T](
@@ -140,7 +173,18 @@ class CaptureController:
         clock: Callable[[], datetime] = local_now,
         poll_interval: float = 2.0,
         confirm_interval: float = 0.25,
+        shutdown_timeout: float = 3.0,
+        shutdown_close_timeout: float = 1.0,
+        recording_changed: Callable[[RecordingSnapshot], None] = lambda snapshot: None,
+        recording_directory: Path | None = None,
+        recording_start_timeout: float = 5.0,
+        recording_stop_timeout: float = 5.0,
+        recording_ready_timeout: float = 5.0,
     ) -> None:
+        if any(not math.isfinite(value) or value <= 0 for value in (
+            shutdown_timeout, shutdown_close_timeout,
+        )):
+            raise ValueError("shutdown timeouts must be positive and finite")
         self.client_factory = client_factory
         self.changed = changed
         self.notify = notify
@@ -148,6 +192,8 @@ class CaptureController:
         self.clock = clock
         self.poll_interval = poll_interval
         self.confirm_interval = confirm_interval
+        self.shutdown_timeout = shutdown_timeout
+        self.shutdown_close_timeout = shutdown_close_timeout
         self.snapshot = CaptureSnapshot(enabled=enabled)
         self.last_download: Path | None = None
         self.last_failed_download: Path | None = None
@@ -160,8 +206,15 @@ class CaptureController:
         self._poll_task: asyncio.Task[None] | None = None
         self._action_task: asyncio.Task[None] | None = None
         self._close_task: asyncio.Task[None] | None = None
+        self._shutdown_task: asyncio.Task[None] | None = None
+        self._uncertain_mutations: set[str] = set()
         self._closing = False
         self._warned_unavailable = False
+        self.recording = RecordingController(
+            self, changed=recording_changed, directory=recording_directory, clock=clock,
+            start_timeout=recording_start_timeout, stop_timeout=recording_stop_timeout,
+            ready_timeout=recording_ready_timeout,
+        )
 
     def _update(self, **changes) -> None:
         snapshot = replace(self.snapshot, **changes)
@@ -169,6 +222,7 @@ class CaptureController:
             self.snapshot = snapshot
             if not self._closing:
                 self.changed(snapshot)
+        self.recording.set_blocked(bool(self.snapshot.busy or self.snapshot.configuring_syslog))
 
     def _notice(self, text: str, severity: Severity = "information") -> None:
         if not self._closing:
@@ -194,6 +248,10 @@ class CaptureController:
         self._check_open()
         if state.state not in ("Idle", "Capturing"):
             raise ATAProtocolError("ATA packet-capture state is unavailable")
+        if state.state == "Idle":
+            self._uncertain_mutations.discard("stop")
+        if not state.exists:
+            self._uncertain_mutations.discard("delete")
         self._warned_unavailable = False
         self._update(state=state)
         return state
@@ -207,7 +265,7 @@ class CaptureController:
     async def refresh(self) -> bool:
         if (
             self._closing or not self.snapshot.enabled or self.snapshot.busy
-            or self.snapshot.configuring_syslog
+            or self.snapshot.configuring_syslog or self.snapshot.recording_busy
             or self._lock.locked()
         ):
             return False
@@ -252,11 +310,11 @@ class CaptureController:
         The trace owns cancellation/await of this call before final client close.
         """
         self._check_open()
-        if not self.snapshot.enabled or self.snapshot.busy or self.snapshot.configuring_syslog:
+        if not self.snapshot.enabled or self.snapshot.busy or self.snapshot.configuring_syslog or self.snapshot.recording_busy:
             return None
         async with self._lock:
             self._check_open()
-            if self.snapshot.busy or self.snapshot.configuring_syslog:
+            if self.snapshot.busy or self.snapshot.configuring_syslog or self.snapshot.recording_busy:
                 return None
             try:
                 async with asyncio.timeout(timeout):
@@ -275,11 +333,12 @@ class CaptureController:
     async def _poll(self) -> None:
         while not self._closing:
             await self.refresh()
+            await self.recording.refresh()
             await asyncio.sleep(self.poll_interval)
 
     def request(self, action: CaptureAction) -> bool:
         """Admit once, synchronously; never queue or replace an active action."""
-        if self._closing or not self.snapshot.toggle_enabled:
+        if self._closing or self.recording.snapshot.busy or not self.snapshot.toggle_enabled:
             return False
         if action == "download" and not self.snapshot.download_enabled:
             return False
@@ -300,6 +359,20 @@ class CaptureController:
         if self._action_task is not None:
             await asyncio.shield(self._action_task)
 
+    def request_recording(self, action: RecordingAction, port: int) -> bool:
+        """Admit a port-specific intent into the same action slot as capture."""
+        if (
+            self._closing or self.snapshot.busy or self.snapshot.recording_busy
+            or self.snapshot.configuring_syslog or not self.recording.admit(action, port)
+        ):
+            return False
+        deadline = asyncio.get_running_loop().time() + self.recording.start_timeout
+        self._update(recording_busy=True)
+        self._action_task = asyncio.create_task(
+            self.recording.act(action, port, deadline), name=f"ata-recording-{action}-{port}",
+        )
+        return True
+
     async def _confirm(self, predicate: Callable[[CaptureState], bool]) -> None:
         for attempt in range(3):
             if predicate(await self._status()):
@@ -316,16 +389,20 @@ class CaptureController:
                 if action == "start" and state.state == "Idle":
                     if state.exists:
                         self._check_open()
+                        self._uncertain_mutations.add("delete")
                         await client.packet_capture_delete()
                         await self._confirm(lambda value: value.state != "Capturing" and not value.exists)
+                        self._uncertain_mutations.discard("delete")
                     self._check_open()
                     await client.packet_capture_start()
                     await self._confirm(lambda value: value.state == "Capturing")
                     self._notice("Capture started")
                 elif action == "stop" and state.state == "Capturing":
                     self._check_open()
+                    self._uncertain_mutations.add("stop")
                     await client.packet_capture_stop()
                     await self._confirm(lambda value: value.state != "Capturing")
+                    self._uncertain_mutations.discard("stop")
                     self._notice("Capture stopped")
                 elif action == "download" and state.state == "Idle" and state.exists:
                     await self._download(client)
@@ -432,8 +509,10 @@ class CaptureController:
             elif state.exists:
                 self._check_open()
                 self._remote_delete_requested = True
+                self._uncertain_mutations.add("delete")
                 await client.packet_capture_delete()
                 await self._confirm(lambda value: not value.exists)
+                self._uncertain_mutations.discard("delete")
             self._notice(f"Saved PCAP: {export.published}")
         except BaseException as error:
             failure = error
@@ -463,11 +542,7 @@ class CaptureController:
         self.begin_close()
         if self._close_task is None:
             self._close_task = asyncio.create_task(self._finish_close(), name="ata-capture-close")
-        try:
-            await asyncio.shield(self._close_task)
-        except asyncio.CancelledError:
-            await self._close_task
-            raise
+        await _settle(self._close_task)
 
     async def _finish_close(self) -> None:
         await asyncio.gather(
@@ -476,3 +551,92 @@ class CaptureController:
         )
         async with self._lock:
             await self._discard_client()
+
+    async def shutdown_cleanup(self) -> None:
+        """Explicit app-exit discard, not a side effect of ordinary close.
+
+        The app must first settle its setup, registration, and discovery owners.
+        Local close is awaited before creating a fresh, exclusive cleanup session.
+        Stages have independent overall deadlines; transport close is also bounded.
+        No presentation callback, download, or automatic mutation retry is made.
+        """
+        self.begin_close()
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.create_task(
+                self._finish_shutdown_cleanup(), name="ata-shutdown-cleanup",
+            )
+        await _settle(self._shutdown_task)
+
+    async def _close_cleanup_client(self, client: CaptureClient) -> None:
+        try:
+            async with asyncio.timeout(self.shutdown_close_timeout):
+                await client.aclose()
+        except Exception:
+            # Remote exit cleanup is deliberately silent, including close errors.
+            pass
+
+    async def _finish_shutdown_cleanup(self) -> None:
+        await self.close()
+        if not self.snapshot.enabled:
+            return
+        client: CaptureClient | None = None
+        try:
+            for stage in ("syslog", "capture", "recording"):
+                try:
+                    async with asyncio.timeout(self.shutdown_timeout):
+                        if client is None:
+                            client = self.client_factory()
+                        if stage == "syslog":
+                            await client.syslog_disable()
+                        elif stage == "capture":
+                            await self._cleanup_packet_capture(client)
+                        else:
+                            await self.recording.cleanup(client)
+                except Exception:
+                    # Never reuse a failed/uncertain session, or let its stage
+                    # consume the other stage's independent deadline.
+                    if client is not None:
+                        await self._close_cleanup_client(client)
+                        client = None
+        finally:
+            if client is not None:
+                await self._close_cleanup_client(client)
+
+    @staticmethod
+    async def _cleanup_status(client: CaptureClient) -> CaptureState:
+        state = await client.packet_capture_status()
+        if state.state not in ("Idle", "Capturing"):
+            raise ATAProtocolError("ATA packet-capture state is unavailable")
+        return state
+
+    async def _cleanup_confirm(
+        self, client: CaptureClient, predicate: Callable[[CaptureState], bool],
+    ) -> CaptureState:
+        for attempt in range(3):
+            state = await self._cleanup_status(client)
+            if predicate(state):
+                return state
+            if attempt < 2:
+                await asyncio.sleep(self.confirm_interval)
+        raise _Unconfirmed("ATA shutdown command could not be confirmed")
+
+    async def _cleanup_packet_capture(self, client: CaptureClient) -> None:
+        state = await self._cleanup_status(client)
+        if state.state == "Capturing":
+            if "stop" not in self._uncertain_mutations:
+                self._uncertain_mutations.add("stop")
+                try:
+                    await client.packet_capture_stop()
+                except (ATAError, OSError):
+                    # An uncertain Stop is not replayed. A fresh stopped state
+                    # can still authorize the different Delete operation.
+                    pass
+            state = await self._cleanup_confirm(client, lambda value: value.state == "Idle")
+            self._uncertain_mutations.discard("stop")
+        if state.exists and "delete" not in self._uncertain_mutations:
+            self._uncertain_mutations.add("delete")
+            await client.packet_capture_delete()
+            await self._cleanup_confirm(
+                client, lambda value: value.state == "Idle" and not value.exists,
+            )
+            self._uncertain_mutations.discard("delete")

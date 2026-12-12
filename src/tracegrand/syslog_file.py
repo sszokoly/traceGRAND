@@ -24,6 +24,7 @@ from .event_modules import (
     CaptureHeader,
     EventModule,
     EventModuleFactory,
+    HeaderObserver,
 )
 from .events import TraceEvent
 from .syslog_receiver import (
@@ -307,10 +308,15 @@ def _collector_timestamp_from_match(match: re.Match[str]) -> datetime | None:
 
 async def _iter_capture_fragments(
     lines: AsyncIterator[str],
+    *,
+    on_header: HeaderObserver | None = None,
 ) -> AsyncGenerator[CaptureFragment, None]:
-    """Yield one normalized fragment per physical source line."""
+    """Observe each immutable physical header once, before routing or replay."""
     async for sequence, line in _aenumerate(lines):
-        yield _decode_capture_fragment(line, sequence=sequence)
+        fragment = _decode_capture_fragment(line, sequence=sequence)
+        if on_header is not None and fragment.header is not None:
+            on_header(fragment.header)
+        yield fragment
 
 
 async def _aenumerate(
@@ -535,6 +541,7 @@ async def iter_syslog_events(
     follow: bool,
     modules: Iterable[EventModuleFactory] | None = None,
     ready: asyncio.Event | None = None,
+    on_header: HeaderObserver | None = None,
 ) -> AsyncGenerator[TraceEvent, None]:
     """Yield mixed events lazily from one capture pass.
 
@@ -549,6 +556,12 @@ async def iter_syslog_events(
     begins. File errors and cancellation propagate to the caller.
     In follow mode, ``ready`` is set after the initial EOF boundary is saved,
     allowing a producer to start without racing the follower's startup seek.
+
+    Optional ``on_header`` observes immutable metadata once per recognized
+    physical record, before event routing (including ignored diagnostics).
+    It must be synchronous and must not mutate parser state. It creates no
+    events, does not depend on event admission, and is not repeated on router
+    replay. Observer errors propagate through the usual reader cleanup.
     """
     if not isinstance(follow, bool):
         raise TypeError("follow must be a bool")
@@ -558,7 +571,7 @@ async def iter_syslog_events(
     try:
         instances = tuple(factory() for factory in factories)
         async with (
-            aclosing(_iter_capture_fragments(lines)) as fragments,
+            aclosing(_iter_capture_fragments(lines, on_header=on_header)) as fragments,
             aclosing(_iter_routed_events(fragments, instances)) as routed,
         ):
             async for event in routed:

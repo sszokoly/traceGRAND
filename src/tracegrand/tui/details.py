@@ -1,4 +1,4 @@
-"""Read-only presentation of one SIP event, independent of parsing and capture."""
+"""Read-only, in-place SIP message and FXS description details."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Static
 
-from ..events import SIPEvent
+from ..events import FXSEvent, SIPEvent
 from .viewport import MINIMUM_WIDTH
 
 
@@ -28,6 +28,7 @@ _HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+:")
 
 def detail_region(
     dashboard: Region, ladder: Region, terminal: Size, *, preferred_height: int | None = None,
+    minimum_height: int = 5,
 ) -> Region | None:
     """Center a content-height panel within minimum-clearance outer bounds.
 
@@ -35,17 +36,20 @@ def detail_region(
     ladder-body edge at maximum height, not mandatory full-height placement.
     Borders/divider/padding/scrollbar consume space *inside* the result. Without
     a preferred height, return the available bounds for measuring content.
+    The default minimum includes SIP's header/divider; headerless FXS uses three.
     """
     if (
         terminal.width < MINIMUM_WIDTH
         or terminal.height < 24
         or dashboard.width < MINIMUM_WIDTH
-        or ladder.height < 7
+        or ladder.height < minimum_height + 2
     ):
         return None
     maximum_height = ladder.height - 2
-    # Two borders, one header row, its divider, and at least one message row.
-    height = maximum_height if preferred_height is None else min(maximum_height, max(5, preferred_height))
+    height = (
+        maximum_height if preferred_height is None
+        else min(maximum_height, max(minimum_height, preferred_height))
+    )
     panel = Region(
         dashboard.x + 2, ladder.y + (ladder.height - height) // 2,
         dashboard.width - 4, height,
@@ -129,11 +133,19 @@ def sip_message_text(wire: str) -> Text:
     return text
 
 
-class SIPDetailBody(VerticalScroll, inherit_bindings=False):
-    """A focused message viewport; no native horizontal overflow is available."""
+def fxs_description_text(description: str) -> Text:
+    """Display only the stored description, safely and without SIP classification."""
+    return Text(
+        _safe_display(description.replace("\r\n", "\n")),
+        style=DETAIL_TEXT, overflow="fold", no_wrap=False, end="",
+    )
+
+
+class DetailBody(VerticalScroll, inherit_bindings=False):
+    """Shared vertical-only viewport; native horizontal overflow stays unavailable."""
 
     DEFAULT_CSS = """
-    SIPDetailBody {
+    DetailBody {
         width: 1fr; height: 1fr; min-width: 0;
         overflow: hidden auto; scrollbar-size-vertical: 1;
     }
@@ -196,6 +208,14 @@ class SIPDetailBody(VerticalScroll, inherit_bindings=False):
         if not (event.ctrl or event.shift):
             super()._on_mouse_scroll_down(event)
         event.stop()
+
+
+class SIPDetailBody(DetailBody):
+    """SIP viewport, retaining its existing type and style selectors."""
+
+
+class FXSDetailBody(DetailBody):
+    """Description viewport, with scrolling only when its content overflows."""
 
 
 class SIPMessageDetails(Widget, can_focus=True, inherit_bindings=False):
@@ -373,4 +393,160 @@ class SIPMessageDetails(Widget, can_focus=True, inherit_bindings=False):
         self.message_text = Text()
         self.query_one("#sip-details-header", Static).update("")
         self.query_one("#sip-details-message", Static).update("")
+        self.post_message(self.Closed())
+
+
+class FXSMessageDetails(Widget, can_focus=True, inherit_bindings=False):
+    """A pinned FXS description on the dashboard, without metadata chrome."""
+
+    class Closed(Message):
+        """Details have hidden and released the inspected FXS event."""
+
+    DEFAULT_CSS = f"""
+    FXSMessageDetails {{
+        visibility: hidden; width: 1; height: 1;
+        layer: fxs-details; position: absolute;
+        background: transparent; padding: 0; overflow: hidden hidden;
+    }}
+    FXSMessageDetails #fxs-details-panel {{
+        width: 1fr; height: 1fr;
+        border: solid {DETAIL_BORDER}; background: {DETAIL_SURFACE};
+        color: {DETAIL_TEXT}; padding: 0;
+    }}
+    FXSMessageDetails FXSDetailBody {{
+        background: {DETAIL_SURFACE}; color: {DETAIL_TEXT};
+    }}
+    FXSMessageDetails #fxs-details-message {{
+        width: 1fr; min-width: 0; height: auto; overflow: hidden hidden;
+        background: {DETAIL_SURFACE}; color: {DETAIL_TEXT};
+    }}
+    FXSMessageDetails #fxs-details-warning {{
+        display: none; width: 1fr; height: 1fr; content-align: center middle;
+        background: {DETAIL_SURFACE}; color: {DETAIL_TEXT};
+    }}
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.event: FXSEvent | None = None
+        self.message_text = Text()
+        self._dashboard: Widget | None = None
+        self._ladder: Widget | None = None
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="fxs-details-panel"):
+            with FXSDetailBody(id="fxs-details-body"):
+                yield Static("", markup=False, id="fxs-details-message")
+        yield Static(
+            "Resize terminal to at least 80 × 24.\nEnter / Esc to close",
+            markup=False, id="fxs-details-warning",
+        )
+
+    @property
+    def body(self) -> FXSDetailBody:
+        return self.query_one(FXSDetailBody)
+
+    @property
+    def is_open(self) -> bool:
+        return self.event is not None
+
+    def open(self, event: FXSEvent, dashboard: Widget, ladder: Widget) -> None:
+        """Pin only this event's description without replacing the dashboard."""
+        if self.is_open:
+            return
+        self.event = event
+        self.message_text = fxs_description_text(event.descr)
+        self._dashboard, self._ladder = dashboard, ladder
+        self.query_one("#fxs-details-message", Static).update(self.message_text)
+        self.app.capture_mouse(None)
+        self.visible = True
+        self._place()
+        self.body.scroll_to(y=0, animate=False, immediate=True, force=True)
+
+    def on_mount(self) -> None:
+        self.screen.screen_layout_refresh_signal.subscribe(self, lambda _: self.reposition())
+
+    def reposition(self) -> None:
+        """Measure again only after the underlying dashboard layout settles."""
+        if self.is_open:
+            self._place()
+
+    def _place(self) -> None:
+        if not self.is_mounted or not self.is_open:
+            return
+        assert self._dashboard is not None and self._ladder is not None
+        region = detail_region(
+            self._dashboard.region, self._ladder.region, self.app.size, minimum_height=3,
+        )
+        panel = self.query_one("#fxs-details-panel")
+        panel.display = region is not None
+        self.query_one("#fxs-details-warning").display = region is None
+        if region is not None:
+            message, body = self.query_one("#fxs-details-message", Static), self.body
+            inner = Size(
+                region.width - panel.styles.gutter.width,
+                region.height - panel.styles.gutter.height,
+            )
+            # Measure without a scrollbar first, including when growing from
+            # an overflowing layout whose old scrollbar reserved a column.
+            message_height = max(1, message.get_content_height(
+                inner, self.app.size,
+                inner.width - body.styles.gutter.width - message.styles.gutter.width,
+            ))
+            preferred_height = (
+                panel.styles.gutter.height + body.styles.gutter.height
+                + message.styles.gutter.height + message_height
+            )
+            body.styles.overflow_y = "hidden" if preferred_height <= region.height else "auto"
+            region = detail_region(
+                self._dashboard.region, self._ladder.region, self.app.size,
+                preferred_height=preferred_height, minimum_height=3,
+            )
+            assert region is not None
+        else:
+            region = self.app.size.region
+        self.styles.width = region.width
+        self.styles.height = region.height
+        self.styles.offset = (region.x, region.y)
+        self._focus_content()
+        self.call_after_refresh(self._clamp_scroll)
+
+    def _focus_content(self) -> None:
+        target = self.body if self.query_one("#fxs-details-panel").display else self
+        if self.app.focused is not target:
+            target.focus(scroll_visible=False)
+
+    def _clamp_scroll(self) -> None:
+        if self.is_mounted and self.is_open:
+            self.body.scroll_to(y=min(self.body.scroll_y, self.body.max_scroll_y), animate=False)
+
+    async def handle_key(self, event: events.Key) -> bool:
+        """Consume input before it can reach dashboard or global bindings."""
+        event.stop()
+        event.prevent_default()
+        if event.key in {"enter", "escape"}:
+            self.action_close()
+        elif self.is_open:
+            self._focus_content()
+            if self.query_one("#fxs-details-panel").display:
+                for binding in Binding.make_bindings(self.body.BINDINGS):
+                    if event.key == binding.key:
+                        await self.body.run_action(binding.action)
+                        break
+        return True
+
+    def on_mouse_down(self) -> None:
+        self._focus_content()
+
+    def action_close(self) -> None:
+        if not self.is_open:
+            return
+        self.app.capture_mouse(None)
+        # Preserve paint order and expose the current ladder, not a saved image.
+        self.visible = False
+        self.styles.width = self.styles.height = 1
+        self.styles.offset = (0, 0)
+        self.event = None
+        self.message_text = Text()
+        self.query_one("#fxs-details-message", Static).update("")
         self.post_message(self.Closed())

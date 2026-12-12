@@ -1,4 +1,4 @@
-"""A bounded quit confirmation over the still-visible, still-running dashboard."""
+"""In-place quit confirmation and shutdown status over the visible dashboard."""
 
 from textual import events
 from textual.app import ComposeResult
@@ -30,6 +30,7 @@ class QuitConfirm(Widget, can_focus=True, inherit_bindings=False):
     def __init__(self) -> None:
         super().__init__()
         self.is_open = False
+        self.shutting_down = False
 
     def compose(self) -> ComposeResult:
         yield Static("Confirm quit? Y/N", markup=False, id="quit-confirm")
@@ -45,11 +46,23 @@ class QuitConfirm(Widget, can_focus=True, inherit_bindings=False):
         self.visible = True
         self._place()
 
+    def show_shutdown(self) -> None:
+        """Replace confirmation with a persistent, non-dismissible status box."""
+        if self.shutting_down or not self.is_mounted:
+            return
+        self.shutting_down = True
+        self.is_open = True
+        self.query_one("#quit-confirm", Static).update("Shutting down")
+        self.app.capture_mouse(None)
+        self.visible = True
+        self._place()
+
     def _place(self) -> None:
         if not self.is_mounted or not self.is_open:
             return
         size = self.app.size
-        width, height = min(30, size.width), min(3, size.height)
+        width = min(21 if self.shutting_down else 30, size.width)
+        height = min(3, size.height)
         self.styles.width, self.styles.height = width, height
         self.styles.offset = ((size.width - width) // 2, (size.height - height) // 2)
         if self.app.focused is not self:
@@ -59,6 +72,8 @@ class QuitConfirm(Widget, can_focus=True, inherit_bindings=False):
         """Consume all modal input before dashboard or global shortcuts run."""
         event.stop()
         event.prevent_default()
+        if self.shutting_down:
+            return True
         if event.key in {"y", "Y"}:
             self.dismiss(True)
         elif event.key in {"n", "N", "escape"}:
@@ -68,7 +83,7 @@ class QuitConfirm(Widget, can_focus=True, inherit_bindings=False):
         return True
 
     def dismiss(self, confirmed: bool) -> None:
-        if not self.is_open:
+        if not self.is_open or self.shutting_down:
             return
         self.app.capture_mouse(None)
         # Retain the layout slot/paint order, and release hidden virtual bounds.
